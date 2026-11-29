@@ -154,6 +154,7 @@ export class ParsedStreamSupervisor {
     if (!process.env.HELIUS_API_KEY) throw new Error('HELIUS_API_KEY is not configured');
     await this.migrateLegacyCheckpoints();
     await this.refreshSubscriptions();
+    if (this.stopped) return;
     this.refreshTimer = setInterval(() => {
       this.refreshSubscriptions().catch((error) => console.error('Wallet subscription refresh failed', error));
     }, REFRESH_MS);

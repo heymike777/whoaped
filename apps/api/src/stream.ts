@@ -1,40 +1,53 @@
-import { createServer } from 'node:http';
+import type { Server } from 'node:http';
+import { closeDatabase } from './db.js';
 import { ParsedStreamSupervisor } from './services/stream-supervisor.js';
 import { syncKolscanDiscovery } from './services/kolscan-discovery.js';
-
-const parsedPort = Number(process.env.PORT);
-const HEALTH_PORT = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 8080;
+import { listenWorkerHealth, workerHealthPorts } from './services/worker-health.js';
 
 const supervisor = new ParsedStreamSupervisor();
-await supervisor.start();
+const healthServers: Server[] = [];
+let ready = false;
+let stopping = false;
+let discoveryTimer: NodeJS.Timeout | undefined;
+
+const shutdown = async (exitCode = 0) => {
+  if (stopping) return;
+  stopping = true;
+  ready = false;
+  clearInterval(discoveryTimer);
+  supervisor.stop();
+  for (const server of healthServers) server.close();
+  await closeDatabase().catch(() => console.error('Failed to close the worker database connection'));
+  process.exitCode = exitCode;
+};
+process.once('SIGINT', () => { void shutdown(); });
+process.once('SIGTERM', () => { void shutdown(); });
 
 const refreshDiscovery = () => {
   void syncKolscanDiscovery()
     .then(result => { if (!result.skipped) console.log(`Kolscan Discovery updated: ${result.count} profiles`); })
     .catch(error => console.error('Kolscan Discovery refresh failed', error));
 };
-refreshDiscovery();
-const discoveryTimer = setInterval(refreshDiscovery, 60 * 60 * 1000);
-
-const healthServer = createServer((request, response) => {
-  if (request.url !== '/health') {
-    response.writeHead(404).end();
-    return;
+try {
+  // Open listeners before MongoDB initialization. Until the first plan loads,
+  // HTTP probes receive 503 instead of a misleading success or a silent timeout.
+  for (const port of workerHealthPorts()) {
+    const server = await listenWorkerHealth(port, () => ready && supervisor.isHealthy());
+    if (stopping) { server.close(); break; }
+    healthServers.push(server);
+    console.info('Stream worker health endpoint listening', { port });
   }
-  const healthy = supervisor.isHealthy();
-  response.writeHead(healthy ? 200 : 503, { 'Content-Type': 'application/json' });
-  response.end(JSON.stringify({ ok: healthy }));
-});
-healthServer.listen(HEALTH_PORT, '0.0.0.0', () => {
-  console.log(`Stream worker health endpoint listening on port ${HEALTH_PORT}`);
-});
-
-const shutdown = () => {
-  clearInterval(discoveryTimer);
-  supervisor.stop();
-  healthServer.close(() => {
-    process.exitCode = 0;
-  });
-};
-process.once('SIGINT', shutdown);
-process.once('SIGTERM', shutdown);
+  if (!stopping) {
+    await supervisor.start();
+    if (!stopping) {
+      ready = true;
+      console.info('Stream worker ready');
+      refreshDiscovery();
+      discoveryTimer = setInterval(refreshDiscovery, 60 * 60 * 1000);
+    }
+  }
+} catch (error) {
+  // Do not log connection errors or URLs that could contain credentials.
+  console.error('Stream worker startup failed', { reason: error instanceof Error ? error.name : 'UnknownError' });
+  await shutdown(1);
+}
