@@ -17,7 +17,7 @@ vi.mock('../services/accounts.js', async (importOriginal) => ({
   withAccountMutation: async (userId: string, work: Function) => work(await (await import('../db.js')).collections(), undefined, userId),
 }));
 
-import { authorizedTelegramWebhook, enqueueTelegramTransaction, handleTelegramUpdate, telegramNotification, telegramWebhookSecret, validSolanaAddress } from '../services/telegram.js';
+import { authorizedTelegramWebhook, enqueueTelegramTransaction, handleTelegramUpdate, telegramGroupNotification, telegramNotification, telegramWebhookSecret, validSolanaAddress } from '../services/telegram.js';
 import type { WalletDocument } from '../db.js';
 import type { NormalizedActivity } from '../chains/types.js';
 const address = '7V4Qz8VvTtKrpWLDPKyPYxMcBoQvfHBkHjx1hq4hGQPe';
@@ -90,7 +90,7 @@ describe('Telegram tracker', () => {
     ])); expect(notification.text).toContain('Bought TEST');
     expect(notification.parseMode).toBe('HTML');
     expect(notification.text).not.toContain('Slot:');
-    expect(notification.text).not.toContain(wallet.address);
+    expect(notification.text).toContain(`<b>Whale</b>  <a href="https://solscan.io/account/${wallet.address}">7V4Qz8…hGQPe</a>`);
   });
   it('retains generic and failed transactions', async () => {
     mocks.walletFind.mockResolvedValue(wallet);
@@ -177,13 +177,24 @@ describe('Telegram tracker', () => {
     }, [{ ...activity, kind: 'balance', title: '−0.010005 SOL', detail: 'Balance change', metadata: {} }],
     new Map([[recipient, 'Cashflow Fees']]));
     expect(text).toContain('💸 <b>TRANSFER</b>');
-    expect(text).toContain('↳ <b>0.01 SOL</b> → <b>Cashflow Fees</b>  So1111…11112');
-    expect(text).not.toContain('<code>So1111…11112</code>');
-    expect(buttons[0]).toEqual([
-      { text: 'Copy 7V4Qz8…hGQPe', copy_text: { text: address } },
-      { text: 'Copy So1111…11112', copy_text: { text: recipient } },
-    ]);
+    expect(text).toContain(`↳ <b>0.01 SOL</b> → <b>Cashflow Fees</b>  <a href="https://solscan.io/account/${recipient}">So1111…11112</a>`);
+    expect(buttons).toEqual([[{ text: 'View transaction ↗', url: 'https://solscan.io/tx/sig' }]]);
     expect(text).toContain('• <code>−0.010005 SOL</code>');
+  });
+  it('keeps complete address links within the Telegram message limit for a large group', () => {
+    const notification = telegramGroupNotification(Array.from({ length: 100 }, (_, index) => ({
+      wallet: { ...wallet, _id: `wallet:${index}`, name: `Wallet ${index}` }, activities: [],
+    })), transaction);
+    expect(notification.text.length).toBeLessThanOrEqual(4000);
+    expect(notification.text).toMatch(/…and \d+ more wallets$/);
+    const links = notification.text.match(/<a href=/g);
+    expect(links?.length).toBeGreaterThan(1);
+    expect(notification.text.match(/<\/a>/g)).toHaveLength(links!.length);
+  });
+  it('does not turn malformed wallet addresses into links', () => {
+    const text = telegramNotification({ ...wallet, address: 'https://example.org/<address>' }, transaction, []).text;
+    expect(text).toContain('<code>https://example.org/&lt;address&gt;</code>');
+    expect(text).not.toContain('<a href=');
   });
   it('escapes wallet and token text before sending Telegram HTML', () => {
     const text = telegramNotification({ ...wallet, name: 'Alice <admin> & Bob' }, transaction,

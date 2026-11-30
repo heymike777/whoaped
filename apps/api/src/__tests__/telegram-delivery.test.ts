@@ -24,7 +24,7 @@ describe('Telegram delivery queue', () => {
     expect(db.telegramJobs.updateOne).toHaveBeenCalledWith({ _id: 'j1' }, { $set: expect.objectContaining({ status: 'sent' }) });
     expect(db.telegramJobs.findOneAndUpdate.mock.calls[1][0].chatId).toEqual({ $nin: ['123'] });
   });
-  it('sends an NFT image with the original caption, copy address and transaction buttons', async () => {
+  it('still delivers legacy NFT jobs with their stored copy address buttons', async () => {
     const buttons = [[{ text: 'Copy So1111…11112', copy_text: { text: 'So11111111111111111111111111111111111111112' } }],
       [{ text: 'View transaction ↗', url: 'https://solscan.io/tx/sig' }]];
     db.telegramJobs.findOneAndUpdate.mockReset().mockResolvedValue(null).mockResolvedValueOnce({

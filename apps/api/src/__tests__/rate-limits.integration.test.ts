@@ -116,7 +116,9 @@ describe('per-account transaction limits', () => {
     expect(message?.text).toContain('Exclusive');
     expect(message?.text).toContain('−0.100005 SOL');
     expect(message?.text).toContain('+0.1 SOL');
-    expect(message?.buttons.flat().flatMap(button => 'copy_text' in button ? [button.copy_text.text] : []).sort()).toEqual([address, exclusive].sort());
+    expect(message?.text).toContain(`<b>Shared</b>  <a href="https://solscan.io/account/${address}">7V4Qz8…hGQPe</a>`);
+    expect(message?.text).toContain(`<b>Exclusive</b>  <a href="https://solscan.io/account/${exclusive}">111111…11111</a>`);
+    expect(message?.buttons).toEqual([[{ text: 'View transaction ↗', url: 'https://solscan.io/tx/internal-transfer' }]]);
     const push = await db.notificationJobs.findOne({ dedupeKey: 'solana:internal-transfer' });
     expect(push?.title).toBe('2 wallets in one transaction');
     expect(push?.body).toContain('Shared:');
