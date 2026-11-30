@@ -171,13 +171,18 @@ describe('Telegram tracker', () => {
     expect(text).toContain('Net result: +0.049995 SOL');
   });
   it('shows transfer recipients without dumping a long raw description', () => {
-    const recipient = 'Recipient111111111111111111111111111111111';
-    const text = telegramNotification(wallet, { ...transaction, feePayer: address, fee: 5000,
+    const recipient = 'So11111111111111111111111111111111111111112';
+    const { text, buttons } = telegramNotification(wallet, { ...transaction, feePayer: address, fee: 5000,
       nativeTransfers: [{ fromUserAccount: address, toUserAccount: recipient, amount: 10000000 }],
     }, [{ ...activity, kind: 'balance', title: '−0.010005 SOL', detail: 'Balance change', metadata: {} }],
-    new Map([[recipient, 'Cashflow Fees']])).text;
+    new Map([[recipient, 'Cashflow Fees']]));
     expect(text).toContain('💸 <b>TRANSFER</b>');
-    expect(text).toContain('↳ <b>0.01 SOL</b> → <b>Cashflow Fees</b>  <code>Recipi…11111</code>');
+    expect(text).toContain('↳ <b>0.01 SOL</b> → <b>Cashflow Fees</b>  So1111…11112');
+    expect(text).not.toContain('<code>So1111…11112</code>');
+    expect(buttons[0]).toEqual([
+      { text: 'Copy 7V4Qz8…hGQPe', copy_text: { text: address } },
+      { text: 'Copy So1111…11112', copy_text: { text: recipient } },
+    ]);
     expect(text).toContain('• <code>−0.010005 SOL</code>');
   });
   it('escapes wallet and token text before sending Telegram HTML', () => {

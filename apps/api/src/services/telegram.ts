@@ -5,7 +5,7 @@ import { BillingError } from '../config/premium.js';
 import { answerStarsPreCheckout, billingCatalog, createBillingSupport, PAYMENT_TERMS, settleStarsPayment } from './billing.js';
 import { TelegramError, telegramCall } from './telegram-api.js';
 
-import { collections, type WalletDocument } from '../db.js';
+import { collections, type TelegramJobButton, type WalletDocument } from '../db.js';
 import type { NormalizedActivity } from '../chains/types.js';
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 import { enrichActivityMetadata } from './token-metadata.js';
@@ -13,7 +13,7 @@ import { AccountLinkError, canonicalAccountId, confirmTelegramLink, linkHash, pr
 import { buildTokenActionLinks } from '../config/token-actions.js';
 import { stakingOffer } from '../config/staking.js';
 import { TELEGRAM_STAKING_URL, telegramStakingEnabled, telegramStakingSummary } from './telegram-staking.js';
-import { formatTelegramActivity, formatTelegramActivityGroup } from './telegram-activity-format.js';
+import { formatTelegramActivityGroup, shortAddress } from './telegram-activity-format.js';
 import { interactionLabel, recordTelegramEvent } from './telegram-analytics.js';
 import { formatPortfolio, getPortfolioSnapshot } from './telegram-portfolio.js';
 import { claimDiscoveryReportChat, formatDiscoveryReport, getDiscoveryCatalog, isDiscoveryReportAdmin } from './kolscan-discovery.js';
@@ -37,7 +37,7 @@ export const telegramUpdateSchema = z.object({
   }).optional(),
 });
 type Update = z.infer<typeof telegramUpdateSchema>;
-type Button = { text: string; url?: string; callback_data?: string };
+type Button = TelegramJobButton | { text: string; callback_data: string };
 const TELEGRAM_WALLET_LIMIT = 200;
 const TELEGRAM_WALLET_PAGE_SIZE = 10;
 const menu = (staking = telegramStakingEnabled()): Button[][] => [
@@ -392,12 +392,22 @@ export function telegramNotification(wallet: WalletDocument, transaction: Parsed
 }
 
 type TelegramWalletActivity = { wallet: WalletDocument; activities: NormalizedActivity[] };
+const MAX_COPY_ADDRESS_BUTTONS = 20;
 
 export function telegramGroupNotification(entries: TelegramWalletActivity[], transaction: ParsedSolanaTransaction, addressLabels?: ReadonlyMap<string, string>) {
-  const text = entries.length === 1
-    ? formatTelegramActivity(entries[0].wallet, transaction, entries[0].activities, addressLabels)
-    : formatTelegramActivityGroup(entries, transaction, addressLabels);
-  const buttons: Array<Array<{ text: string; url: string }>> = [];
+  const copyAddresses = new Set<string>();
+  const addCopyAddress = (address: string) => {
+    if (copyAddresses.has(address)) return true;
+    if (copyAddresses.size === MAX_COPY_ADDRESS_BUTTONS || !validSolanaAddress(address)) return false;
+    copyAddresses.add(address);
+    return true;
+  };
+  // Reserve slots for tracked wallets before adding counterparties from the action lines.
+  entries.forEach(({ wallet }) => addCopyAddress(wallet.address));
+  const text = formatTelegramActivityGroup(entries, transaction, addressLabels, addCopyAddress);
+  const copies = [...copyAddresses].map(address => ({ text: `Copy ${shortAddress(address)}`, copy_text: { text: address } }));
+  const buttons: TelegramJobButton[][] = [];
+  for (let i = 0; i < copies.length; i += 2) buttons.push(copies.slice(i, i + 2));
   const seen = new Set<string>();
   for (const activity of entries.flatMap(entry => entry.activities)) {
     const actions = activity.metadata.tokenActions;

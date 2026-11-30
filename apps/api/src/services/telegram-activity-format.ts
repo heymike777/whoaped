@@ -35,9 +35,12 @@ function html(value: string) {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
-function shortAddress(address: string) {
+export function shortAddress(address: string) {
   return address.length > 14 ? `${address.slice(0, 6)}…${address.slice(-5)}` : address;
 }
+
+type AddressText = (address: string) => string;
+const fullAddressText: AddressText = address => `<code>${html(address)}</code>`;
 
 function amount(value: unknown) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '';
@@ -52,12 +55,12 @@ function tokenLeg(value: unknown) {
   return quantity && symbol ? `${quantity} ${symbol}` : '';
 }
 
-function participant(address: string, addressLabels: ReadonlyMap<string, string>) {
+function participant(address: string, addressLabels: ReadonlyMap<string, string>, addressText: AddressText) {
   const label = limited(addressLabels.get(address), 40);
-  return `${label ? `<b>${html(label)}</b>  ` : ''}<code>${html(shortAddress(address))}</code>`;
+  return `${label ? `<b>${html(label)}</b>  ` : ''}${addressText(address)}`;
 }
 
-function actionLines(activity: NormalizedActivity | undefined, transaction: ParsedSolanaTransaction, walletAddress: string, addressLabels: ReadonlyMap<string, string>) {
+function actionLines(activity: NormalizedActivity | undefined, transaction: ParsedSolanaTransaction, walletAddress: string, addressLabels: ReadonlyMap<string, string>, addressText: AddressText) {
   if (!activity) return [];
   const metadata = record(activity.metadata);
   if (activity.kind === 'swap') {
@@ -123,7 +126,7 @@ function actionLines(activity: NormalizedActivity | undefined, transaction: Pars
     );
     if (outgoing.length) {
       const lines = outgoing.slice(0, 3).map(transfer =>
-        `↳ <b>${html(amount(Number(transfer.amount) / 1e9))} SOL</b> → ${participant(transfer.toUserAccount!, addressLabels)}`,
+        `↳ <b>${html(amount(Number(transfer.amount) / 1e9))} SOL</b> → ${participant(transfer.toUserAccount!, addressLabels, addressText)}`,
       );
       if (outgoing.length > 3) lines.push(`↳ and ${outgoing.length - 3} more recipients`);
       return lines;
@@ -134,7 +137,7 @@ function actionLines(activity: NormalizedActivity | undefined, transaction: Pars
     );
     if (incoming.length) {
       const lines = incoming.slice(0, 3).map(transfer =>
-        `↳ <b>${html(amount(Number(transfer.amount) / 1e9))} SOL</b> ← ${participant(transfer.fromUserAccount!, addressLabels)}`,
+        `↳ <b>${html(amount(Number(transfer.amount) / 1e9))} SOL</b> ← ${participant(transfer.fromUserAccount!, addressLabels, addressText)}`,
       );
       if (incoming.length > 3) lines.push(`↳ and ${incoming.length - 3} more senders`);
       return lines;
@@ -154,6 +157,7 @@ export function formatTelegramActivityGroup(
   entries: Array<{ wallet: WalletDocument; activities: NormalizedActivity[] }>,
   transaction: ParsedSolanaTransaction,
   addressLabels: ReadonlyMap<string, string> = new Map(),
+  shouldUseCopyButton: (address: string) => boolean = () => false,
 ) {
   if (!entries.length) throw new Error('A Telegram transaction needs at least one wallet.');
   const failed = transaction.status === 'error' || transaction.transactionStatus === 'ERROR';
@@ -168,19 +172,22 @@ export function formatTelegramActivityGroup(
   const { icon, label } = kindLabels[kind];
   const isArbitrage = kind === 'swap' && Boolean(record(record(primary?.metadata)?.swap)?.arbitrage);
   const source = limited(primary?.source, 28);
+  // Telegram's tap-to-copy monospace copies the visible text verbatim. Never put
+  // a truncated address in a code span; only the keyboard can copy a hidden value.
+  const addressText: AddressText = address => shouldUseCopyButton(address) ? html(shortAddress(address)) : fullAddressText(address);
   const lines = [
     `${icon} <b>${isArbitrage ? 'ARBITRAGE' : label}</b>${source && !isArbitrage ? ` · ${html(source)}` : ''}`,
   ];
   if (entries.length === 1) {
     const wallet = entries[0].wallet;
-    lines.push(`<b>${html(limited(wallet.name, 40) || 'Wallet')}</b>  <code>${html(shortAddress(wallet.address))}</code>`);
+    lines.push(`<b>${html(limited(wallet.name, 40) || 'Wallet')}</b>  ${addressText(wallet.address)}`);
   } else {
     lines.push(`${entries.length} tracked wallets`);
   }
 
   if (failed) lines.push('', 'Transaction failed; only onchain fees may have changed.');
   else {
-    const actions = actionLines(primary, transaction, transferWallet.address, addressLabels);
+    const actions = actionLines(primary, transaction, transferWallet.address, addressLabels, addressText);
     if (actions.length) lines.push('', ...actions);
     const extra = [...new Set(allActivities.map(({ activity }) => activity).filter(activity => activity !== primary && activity.kind !== 'balance')
       .map(activity => limited(activity.title, 100)).filter(Boolean).map(html))].slice(0, 2);
@@ -189,7 +196,7 @@ export function formatTelegramActivityGroup(
 
   lines.push('', '<b>Balance changes</b>');
   for (const { wallet, activities } of entries) {
-    if (entries.length > 1) lines.push(`<b>${html(limited(wallet.name, 40) || 'Wallet')}</b>  <code>${html(shortAddress(wallet.address))}</code>`);
+    if (entries.length > 1) lines.push(`<b>${html(limited(wallet.name, 40) || 'Wallet')}</b>  ${addressText(wallet.address)}`);
     const balances = transactionBalanceLines(transaction, wallet.address, activities).slice(0, 8);
     lines.push(...balances.map(line => `• <code>${html(limited(line, 100))}</code>`));
   }

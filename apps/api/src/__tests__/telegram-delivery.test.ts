@@ -24,17 +24,19 @@ describe('Telegram delivery queue', () => {
     expect(db.telegramJobs.updateOne).toHaveBeenCalledWith({ _id: 'j1' }, { $set: expect.objectContaining({ status: 'sent' }) });
     expect(db.telegramJobs.findOneAndUpdate.mock.calls[1][0].chatId).toEqual({ $nin: ['123'] });
   });
-  it('sends an NFT image with the original caption and transaction button', async () => {
+  it('sends an NFT image with the original caption, copy address and transaction buttons', async () => {
+    const buttons = [[{ text: 'Copy So1111…11112', copy_text: { text: 'So11111111111111111111111111111111111111112' } }],
+      [{ text: 'View transaction ↗', url: 'https://solscan.io/tx/sig' }]];
     db.telegramJobs.findOneAndUpdate.mockReset().mockResolvedValue(null).mockResolvedValueOnce({
       ...job, photoUrl: 'https://gateway.irys.xyz/nft-image.jpg',
-      buttons: [[{ text: 'View transaction ↗', url: 'https://solscan.io/tx/sig' }]],
+      buttons,
     });
     await drainTelegramJobs();
     expect(fetch).toHaveBeenCalledOnce();
     expect(String(vi.mocked(fetch).mock.calls[0][0])).toContain('/sendPhoto');
     expect(JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string)).toMatchObject({
       photo: 'https://gateway.irys.xyz/nft-image.jpg', caption: job.text, parse_mode: 'HTML',
-      reply_markup: { inline_keyboard: [[{ text: 'View transaction ↗', url: 'https://solscan.io/tx/sig' }]] },
+      reply_markup: { inline_keyboard: buttons },
     });
     expect(db.telegramJobs.updateOne).toHaveBeenCalledWith({ _id: 'j1' }, { $set: expect.objectContaining({ status: 'sent' }) });
   });

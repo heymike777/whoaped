@@ -116,6 +116,7 @@ describe('per-account transaction limits', () => {
     expect(message?.text).toContain('Exclusive');
     expect(message?.text).toContain('−0.100005 SOL');
     expect(message?.text).toContain('+0.1 SOL');
+    expect(message?.buttons.flat().flatMap(button => 'copy_text' in button ? [button.copy_text.text] : []).sort()).toEqual([address, exclusive].sort());
     const push = await db.notificationJobs.findOne({ dedupeKey: 'solana:internal-transfer' });
     expect(push?.title).toBe('2 wallets in one transaction');
     expect(push?.body).toContain('Shared:');
