@@ -52,6 +52,24 @@ async function pendingLink() {
 }
 
 describe('atomic Telegram account linking (real MongoDB replica set)', () => {
+  it('creates non-partial owner indexes and supports sorting active wallets in either direction', async () => {
+    const ownerKey = { userId: 1 };
+    const walletKey = { userId: 1, deletedAt: 1, createdAt: -1, _id: -1 } as const;
+    for (const [collection, key] of [[db.sessions, ownerKey], [db.telegramJobs, ownerKey], [db.wallets, walletKey]] as const) {
+      const ownerIndex = (await collection.indexes()).find(index => JSON.stringify(index.key) === JSON.stringify(key));
+      expect(ownerIndex).toBeDefined();
+      expect(ownerIndex?.partialFilterExpression).toBeUndefined();
+    }
+
+    for (const direction of [1, -1] as const) {
+      const plan = await db.wallets.find({ userId: source, deletedAt: null })
+        .sort({ createdAt: direction, _id: direction }).hint(walletKey).explain('executionStats');
+      expect(plan.executionStats.nReturned).toBe(2);
+      expect(plan.executionStats.totalDocsExamined).toBe(2);
+      expect(JSON.stringify(plan.queryPlanner.winningPlan)).not.toContain('"stage":"SORT"');
+    }
+  });
+
   it('counts only visible activity within 24 hours for the authenticated watchlist', async () => {
     const recent = new Date(Date.now() - 60_000);
     const row = { userId: source, walletId: 'mobile-shared', chain: 'solana', eventIndex: 0, slot: 1,

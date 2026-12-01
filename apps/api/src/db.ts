@@ -249,6 +249,8 @@ async function ensureIndexes(database: Db) {
     db.users.createIndex({ mergedInto: 1 }, { sparse: true }),
     db.sessions.createIndex({ tokenHash: 1 }, { unique: true }),
     db.sessions.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+    // Account deletion and merge address every session owned by the account.
+    db.sessions.createIndex({ userId: 1 }),
     db.accountDeletionReceipts.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.payboxImports.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.payboxImports.createIndex({ userId: 1 }),
@@ -256,6 +258,8 @@ async function ensureIndexes(database: Db) {
       { userId: 1, chain: 1, address: 1 },
       { unique: true, partialFilterExpression: { deletedAt: null } },
     ),
+    // Keep archived wallets indexed for merges/deletion and active lists sorted in either direction.
+    db.wallets.createIndex({ userId: 1, deletedAt: 1, createdAt: -1, _id: -1 }),
     db.wallets.createIndex({ chain: 1, address: 1, status: 1 }),
     db.ingestionEvents.createIndex({ provider: 1, externalId: 1 }, { unique: true }),
     db.ingestionEvents.createIndex({ receivedAt: 1 }, { expireAfterSeconds: 7 * 24 * 60 * 60 }),
@@ -283,6 +287,8 @@ async function ensureIndexes(database: Db) {
     db.telegramJobs.createIndex({ walletId: 1, txHash: 1 }, { unique: true }),
     db.telegramJobs.createIndex({ status: 1, availableAt: 1, createdAt: 1 }),
     db.telegramJobs.createIndex({ chatId: 1, createdAt: -1, _id: -1 }),
+    // Covers the owner branch of account deletion and failed-alert opt-out.
+    db.telegramJobs.createIndex({ userId: 1 }),
     db.telegramUpdates.createIndex({ status: 1, availableAt: 1, createdAt: 1 }),
     db.telegramChats.createIndex({ userId: 1 }, { unique: true, partialFilterExpression: { userId: { $type: 'string' } } }),
     db.telegramChats.createIndex({ username: 1 }),
