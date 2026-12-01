@@ -1,6 +1,7 @@
 import { isDustInboundTransfer, solanaAdapter, walletHasDirectActivity, type ParsedSolanaTransaction } from '../chains/solana.js';
 import type { Collections, TransactionDocument, WalletDocument } from '../db.js';
 import { reconcileNativeBalanceChanges } from './native-balance-reconciliation.js';
+import { findSolanaIngestionEvents } from './solana-ingestion-events.js';
 import { enrichActivityMetadata } from './token-metadata.js';
 
 function hasRoute(value: unknown) {
@@ -24,9 +25,7 @@ export async function reclassifyStoredActivities(
     && (transaction.kind === 'balance' || transaction.kind === 'swap'));
   if (!stale.length) return transactions;
 
-  const events = await db.ingestionEvents.find({
-    externalId: { $in: [...new Set(stale.map((transaction) => transaction.txHash))] },
-  }).sort({ receivedAt: -1 }).toArray();
+  const events = await findSolanaIngestionEvents(db.ingestionEvents, stale.map(transaction => transaction.txHash));
   const eventBySignature = new Map<string, { _id: string; payload: unknown }>();
   events.forEach((event) => {
     if (!eventBySignature.has(event.externalId)) eventBySignature.set(event.externalId, event);

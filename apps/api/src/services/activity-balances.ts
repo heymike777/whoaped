@@ -1,5 +1,6 @@
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 import type { Collections, TransactionDocument, WalletDocument } from '../db.js';
+import { findSolanaIngestionEvents } from './solana-ingestion-events.js';
 import { transactionBalanceLines } from './transaction-balances.js';
 
 /** Upgrade retained history from existing ingestion payloads, without paid RPC calls. */
@@ -15,8 +16,7 @@ export async function withActivityBalances(
   };
   const missing = transactions.filter(needsRefresh);
   if (!missing.length) return transactions;
-  const events = await db.ingestionEvents.find({ externalId: { $in: [...new Set(missing.map(tx => tx.txHash))] } })
-    .sort({ receivedAt: -1 }).toArray();
+  const events = await findSolanaIngestionEvents(db.ingestionEvents, missing.map(tx => tx.txHash));
   const payloads = new Map<string, ParsedSolanaTransaction>();
   for (const event of events) {
     const payload = event.payload as Partial<ParsedSolanaTransaction> | null;
