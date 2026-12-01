@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import type { Collections } from '../db.js';
+import { activityView } from '../services/activity-view.js';
 let replica: MongoMemoryReplSet;
 let database: typeof import('../db.js');
 let quota: typeof import('../services/rate-limits.js');
@@ -43,6 +44,34 @@ async function seed(count: number, owner = user, age = 0, spacing = 0, prefix = 
 }
 
 describe('per-account transaction limits', () => {
+  it('prices a fresh undated live transfer across Activity, push and Telegram without repricing history', async () => {
+    const sol = 'So11111111111111111111111111111111111111112';
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ [sol]: { usdPrice: 100 } }), {
+      headers: { 'content-type': 'application/json' },
+    }));
+    const base = { accountKeys: [address], nativeTransfers: [{ fromUserAccount: address, toUserAccount: 'receiver', amount: 1_000_000_000 }] };
+    await ingest({ ...base, signature: 'usd-live', slot: 500 }, {
+      provider: 'helius-parsed-stream',
+      streamTiming: { streamReceivedAt: +now, streamProcessingStartedAt: +now },
+    });
+    await ingest({ ...base, signature: 'usd-stale', slot: 499 }, {
+      provider: 'helius-parsed-stream',
+      streamTiming: { streamReceivedAt: +now - 6 * 60_000, streamProcessingStartedAt: +now },
+    });
+    await ingest({ ...base, signature: 'usd-history', slot: 498 }, { provider: 'helius-parsed-events' });
+
+    const activity = await db.transactions.findOne({ txHash: 'usd-live' });
+    expect(activity?.balancePrices).toEqual({ [sol]: 100 });
+    expect(activityView(activity!).metadata.balanceChanges).toEqual(['−1 SOL ($100.00)']);
+    expect((await db.notificationJobs.findOne({ dedupeKey: 'solana:usd-live' }))?.body).toBe('−1 SOL ($100.00)');
+    expect((await db.telegramJobs.findOne({ txHash: 'usd-live' }))?.text).toContain('−1 SOL ($100.00)');
+    for (const txHash of ['usd-stale', 'usd-history']) {
+      expect(await db.transactions.findOne({ txHash })).not.toHaveProperty('balancePrices');
+      expect((await db.telegramJobs.findOne({ txHash }))?.text).not.toContain('($100.00)');
+    }
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).startsWith('https://api.jup.ag/price/v3?'))).toHaveLength(1);
+  });
+
   it('allows exactly 20/min, sends one cooldown notice per channel, then stops all owned addresses', async () => {
     for (let i = 0; i < 20; i++) expect((await quota.admitAccountTransaction(user, `sig:${i}`, i + 1, now)).allowed).toBe(true);
     const decision = await quota.admitAccountTransaction(user, 'sig:21', 21, now);

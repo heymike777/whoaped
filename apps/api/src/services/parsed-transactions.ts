@@ -64,8 +64,12 @@ export async function ingestParsedTransaction(
   if (!involvedWallets.length) return { activities: 0 };
   const deltasByAddress = new Map([...new Set(involvedWallets.map(wallet => wallet.address))]
     .map(address => [address, transactionBalanceDeltas(transaction, address)]));
+  // Parsed Streams can omit blockTime. Only a genuinely live frame can use
+  // its receipt time for a current price; an undated history row cannot.
+  const quoteTime = transaction.blockTime ?? (options.provider === 'helius-parsed-stream' && options.streamTiming
+    ? options.streamTiming.streamReceivedAt / 1000 : undefined);
   const [prices, normalizedByWallet] = await Promise.all([
-    transactionPrices([...deltasByAddress.values()].flatMap(({ deltas }) => deltas.map(delta => delta.mint)), transaction.blockTime),
+    transactionPrices([...deltasByAddress.values()].flatMap(({ deltas }) => deltas.map(delta => delta.mint)), quoteTime),
     Promise.all(involvedWallets.map(async (wallet) => ({
       wallet,
       activities: await Promise.all((failed ? [{

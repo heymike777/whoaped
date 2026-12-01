@@ -120,7 +120,10 @@ describe('parsed transaction ingestion', () => {
     const sol = 'So11111111111111111111111111111111111111112';
     const blockTime = Math.floor(Date.now() / 1000);
     mocks.prices.mockResolvedValue({ [sol]: 100 });
-    await ingestParsedTransaction(transaction({ blockTime, feePayer: walletAddress, fee: 5000 }), { provider: 'helius-parsed-stream' });
+    await ingestParsedTransaction(transaction({ blockTime, feePayer: walletAddress, fee: 5000 }), {
+      provider: 'helius-parsed-stream',
+      streamTiming: { streamReceivedAt: blockTime * 1000 + 1_000, streamProcessingStartedAt: blockTime * 1000 + 2_000 },
+    });
     expect(mocks.prices).toHaveBeenCalledWith([sol], blockTime);
     const [, { $set, $setOnInsert }] = mocks.transactionUpdateOne.mock.calls[0];
     expect($setOnInsert.balancePrices).toEqual({ [sol]: 100 });
@@ -134,6 +137,19 @@ describe('parsed transaction ingestion', () => {
       expect.anything(),
     );
     expect($set).not.toHaveProperty('balancePrices'); // A later replay must not overwrite the original quote.
+  });
+
+  it('uses frame receipt time for undated live quotes, never processing time or history receipt', async () => {
+    const streamTiming = { streamReceivedAt: 1_755_000_000_123, streamProcessingStartedAt: 1_755_000_001_000 };
+    const sol = 'So11111111111111111111111111111111111111112';
+    await ingestParsedTransaction(transaction({ blockTime: null }), { provider: 'helius-parsed-stream', streamTiming });
+    await ingestParsedTransaction(transaction(), { provider: 'helius-parsed-events', streamTiming });
+    await ingestParsedTransaction(transaction(), { provider: 'helius-parsed-stream' });
+    expect(mocks.prices.mock.calls).toEqual([
+      [[sol], 1_755_000_000.123],
+      [[sol], undefined],
+      [[sol], undefined],
+    ]);
   });
 
   it('ignores failed transactions when opt-in is off', async () => {
