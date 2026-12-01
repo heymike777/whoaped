@@ -3,6 +3,7 @@ import type { ClientSession } from 'mongodb';
 import { collections, type Collections, type TrackingStateDocument, type WalletDocument } from '../db.js';
 import { premiumAccess } from './premium-access.js';
 import { canonicalAccountId, withAccountMutation } from './accounts.js';
+import { telegramChatOwnerFilter } from './telegram-chat-owner.js';
 
 // Policies are selected exclusively from server-verified, time-limited paid access.
 export const FREE_TRANSACTION_LIMITS = [
@@ -29,14 +30,29 @@ export function subscriptionBlocked(state: TrackingStateDocument | null | undefi
 }
 
 export async function quotaDeadline(db: Collections, userId: string, now: Date, session?: ClientSession, merging = false) {
+  const policies = await accountPolicy(userId, db, session, now);
+  const nowMs = now.getTime();
+  const extra = merging ? 1 : 0;
+  const widestWindow = Math.max(...policies.map(policy => policy.durationMs));
+  const maxLimit = Math.max(...policies.map(policy => policy.limit));
+  type Boundaries = Partial<Record<(typeof policies)[number]['name'], { observedAt: Date }[]>>;
+  // The limit-th newest timestamp gives the same release time as the old count + ascending skip.
+  // A merge pauses only when it is strictly over quota, so it also needs the next timestamp.
+  const [boundaries] = await db.rateEvents.aggregate<Boundaries>([
+    { $match: { userId, observedAt: { $gt: new Date(nowMs - widestWindow) } } },
+    { $sort: { observedAt: -1 } },
+    { $limit: maxLimit + extra },
+    { $project: { _id: 0, observedAt: 1 } },
+    { $facet: Object.fromEntries(policies.map(policy => [
+      policy.name, [{ $skip: policy.limit - 1 }, { $limit: 1 + extra }],
+    ])) },
+  ], { session }).toArray();
   const exceeded: string[] = [];
   let until = 0;
-  for (const policy of await accountPolicy(userId, db, session, now)) {
-    const query = { userId, observedAt: { $gt: new Date(now.getTime() - policy.durationMs) } };
-    const count = await db.rateEvents.countDocuments(query, { session });
-    if (merging ? count <= policy.limit : count < policy.limit) continue;
-    const [release] = await db.rateEvents.find(query, { session }).sort({ observedAt: 1, _id: 1 }).skip(count - policy.limit).limit(1).toArray();
-    if (!release) continue;
+  for (const policy of policies) {
+    const release = boundaries?.[policy.name]?.[0];
+    const trigger = boundaries?.[policy.name]?.[extra];
+    if (!release || !trigger || trigger.observedAt.getTime() <= nowMs - policy.durationMs) continue;
     until = Math.max(until, release.observedAt.getTime() + policy.durationMs);
     exceeded.push(`${policy.limit}/${policy.name}`);
   }
@@ -45,7 +61,7 @@ export async function quotaDeadline(db: Collections, userId: string, now: Date, 
 
 async function queueTrackingNotice(db: Collections, session: ClientSession, userId: string, text: string, until: Date | null, now: Date) {
   const id = `tracking:${randomUUID()}`;
-  const chat = await db.telegramChats.findOne(userId.startsWith('telegram:') ? { _id: userId.slice(9) } : { userId }, { session });
+  const chat = await db.telegramChats.findOne(userId.startsWith('telegram:') ? { _id: userId.slice(9) } : telegramChatOwnerFilter(userId), { session });
   if (chat && !chat.disabledAt) await db.telegramJobs.insertOne({
     _id: randomUUID(), kind: 'account', userId, chatId: chat._id, walletId: `account:${userId}`,
     txHash: id, slot: 0, text, buttons: [], priority: 1,

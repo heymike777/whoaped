@@ -83,12 +83,47 @@ describe('per-account transaction limits', () => {
     expect(state?.reason).toBe('20/minute, 100/hour, 300/day');
     expect(state!.cooldownUntil!.getTime()).toBeGreaterThan(now.getTime() + 20 * 60 * 60_000);
   });
+  it('uses one DB query for all windows, includes tied timestamps, and excludes exact cutoff timestamps', async () => {
+    const minute = 60_000, hour = 60 * minute, day = 24 * hour;
+    await seed(20, user, 15_000, 0, 'minute');
+    await seed(1, user, minute, 0, 'minute-cutoff');
+    await seed(79, user, 10 * minute, 0, 'hour');
+    await seed(1, user, hour, 0, 'hour-cutoff');
+    await seed(199, user, 3 * hour, 0, 'day');
+    await seed(1, user, day, 0, 'day-cutoff');
+    const aggregate = vi.spyOn(db.rateEvents, 'aggregate');
+    const counts = vi.spyOn(db.rateEvents, 'countDocuments');
+    try {
+      const expected = { until: new Date(now.getTime() + day - 3 * hour), reason: '20/minute, 100/hour, 300/day' };
+      await expect(quota.quotaDeadline(db, user, now)).resolves.toEqual(expected);
+      expect(aggregate).toHaveBeenCalledOnce();
+      expect(counts).not.toHaveBeenCalled();
+      await expect(quota.quotaDeadline(db, user, now, undefined, true)).resolves.toBeNull();
+      await seed(1, user, 10_000, 0, 'over');
+      await expect(quota.quotaDeadline(db, user, now, undefined, true)).resolves.toEqual(expected);
+    } finally { aggregate.mockRestore(); counts.mockRestore(); }
+  });
   it('serializes concurrent stream deliveries instead of admitting beyond 20', async () => {
     const results = await Promise.all(Array.from({ length: 25 }, (_, i) => quota.admitAccountTransaction(user, `parallel:${i}`, i + 1, now)));
     expect(results.filter(r => r.allowed)).toHaveLength(20);
     expect(results.filter(r => r.cooldownStarted)).toHaveLength(1);
     expect(await db.rateEvents.countDocuments({ userId: user })).toBe(20);
   }, 15_000);
+  it('preserves the paid quota at the 3,000-event day boundary', async () => {
+    const hour = 60 * 60_000;
+    await db.accountEntitlements.insertOne({
+      _id: `whoaped-premium:${user}`, userId: user, provider: 'whoaped-billing', externalId: `whoaped-premium:${user}`,
+      feature: 'premium', createdAt: now, expiresAt: new Date(now.getTime() + hour),
+    });
+    await seed(60, user, 15_000, 0, 'paid-minute');
+    await seed(940, user, 10 * 60_000, 0, 'paid-hour');
+    await seed(2_000, user, 3 * hour, 0, 'paid-day');
+    const expected = { until: new Date(now.getTime() + 21 * hour), reason: '60/minute, 1000/hour, 3000/day' };
+    await expect(quota.quotaDeadline(db, user, now)).resolves.toEqual(expected);
+    await expect(quota.quotaDeadline(db, user, now, undefined, true)).resolves.toBeNull();
+    await seed(1, user, 10_000, 0, 'paid-over');
+    await expect(quota.quotaDeadline(db, user, now, undefined, true)).resolves.toEqual(expected);
+  });
   it('charges one signature across all wallets, including unclassified transactions', async () => {
     await ingest({ signature: 'both-wallets', slot: 500, accountKeys: [address, exclusive],
       instructions: [{ instructionName: 'authorize', decoded: { accounts: [

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { BillingError } from '../config/premium.js';
 import { answerStarsPreCheckout, billingCatalog, createBillingSupport, PAYMENT_TERMS, settleStarsPayment } from './billing.js';
 import { TelegramError, telegramCall } from './telegram-api.js';
+import { telegramChatOwnerFilter } from './telegram-chat-owner.js';
 
 import { collections, type TelegramJobButton, type WalletDocument } from '../db.js';
 import type { NormalizedActivity } from '../chains/types.js';
@@ -431,7 +432,7 @@ export async function enqueueTelegramTransactionGroup(entries: TelegramWalletAct
   }
   for (const [accountId, group] of byAccount) await withAccountMutation(accountId, async (database, session, currentAccountId) => {
     const chatId = currentAccountId.startsWith('telegram:') ? currentAccountId.slice(9)
-      : (await database.telegramChats.findOne({ userId: currentAccountId }, { session }))?._id;
+      : (await database.telegramChats.findOne(telegramChatOwnerFilter(currentAccountId), { session }))?._id;
     if (!chatId) return;
     if ((transaction.status === 'error' || transaction.transactionStatus === 'ERROR')
       && (await database.users.findOne({ _id: currentAccountId }, { session }))?.trackFailedTransactions !== true) return;

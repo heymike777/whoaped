@@ -3,6 +3,7 @@ import type { ClientSession } from 'mongodb';
 import { mergePaidAccess, premiumAccess } from './premium-access.js';
 import { getTrackingStatus, mergeAccountRateLimits } from './rate-limits.js';
 import { collections, withDatabaseTransaction, type Collections } from '../db.js';
+import { telegramChatOwnerFilter } from './telegram-chat-owner.js';
 
 export class AccountLinkError extends Error {}
 export class AccountUnavailableError extends Error {}
@@ -46,7 +47,7 @@ export async function getAccount(userId: string) {
   const db = await collections();
   const accountId = await canonicalAccountId(userId, db);
   const user = await db.users.findOne({ _id: accountId });
-  const chat = await db.telegramChats.findOne({ userId: accountId });
+  const chat = await db.telegramChats.findOne(telegramChatOwnerFilter(accountId));
   const now = new Date();
   const entitlements = await db.accountEntitlements.find({ userId: accountId, revokedAt: { $exists: false }, $or: [
     { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } },
@@ -78,7 +79,7 @@ export async function createTelegramLink(userId: string) {
   const now = new Date(), expiresAt = new Date(now.getTime() + 10 * 60_000);
   const code = String(randomInt(100_000, 1_000_000));
   await withAccountMutation(userId, async (db, session, accountId) => {
-    if (await db.telegramChats.findOne({ userId: accountId }, { session })) throw new AccountLinkError('Telegram is already connected to this account.');
+    if (await db.telegramChats.findOne(telegramChatOwnerFilter(accountId), { session })) throw new AccountLinkError('Telegram is already connected to this account.');
     // Reissuing cancels earlier links. Only a hash of the high-entropy token is stored.
     await db.accountLinks.updateMany({ userId: accountId, status: 'pending' }, { $set: { status: 'cancelled' } }, { session });
     await db.accountLinks.insertOne({ _id: linkHash(token), userId: accountId, code, createdAt: now, expiresAt, status: 'pending' }, { session });
@@ -93,7 +94,7 @@ export async function previewTelegramLink(token: string, chatId: string) {
     { claimedChatId: { $exists: false } }, { claimedChatId: chatId },
   ] }, { $set: { claimedChatId: chatId } }, { returnDocument: 'after' });
   if (!link) throw new AccountLinkError('This connection link expired or was used. Create a new one in the app.');
-  const other = await db.telegramChats.findOne({ userId: await canonicalAccountId(link.userId, db) });
+  const other = await db.telegramChats.findOne(telegramChatOwnerFilter(await canonicalAccountId(link.userId, db)));
   if (other && other._id !== chatId) throw new AccountLinkError('This app account is connected to another Telegram account.');
   return link;
 }
@@ -114,7 +115,7 @@ export async function confirmTelegramLink(token: string, chatId: string, usernam
     if (!await lockAccount(db, session, sourceId)) throw new AccountLinkError('This app account no longer exists.');
     const chat = await db.telegramChats.findOne({ _id: chatId }, options);
     const targetId = await canonicalAccountId(chat?.userId ?? `telegram:${chatId}`, db, session);
-    const otherChat = await db.telegramChats.findOne({ userId: sourceId }, options);
+    const otherChat = await db.telegramChats.findOne(telegramChatOwnerFilter(sourceId), options);
     if (otherChat && otherChat._id !== chatId) throw new AccountLinkError('This app account is connected to another Telegram account.');
     const now = new Date();
     await db.users.updateOne({ _id: targetId }, { $inc: { writeVersion: 1 }, $setOnInsert: { createdAt: now } }, { ...options, upsert: true });
