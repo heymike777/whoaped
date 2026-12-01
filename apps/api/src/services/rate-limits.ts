@@ -21,10 +21,14 @@ export async function accountPolicy(userId: string, db?: Collections, session?: 
   return (await premiumAccess(userId, db, session, now)).active ? PREMIUM_TRANSACTION_LIMITS : FREE_TRANSACTION_LIMITS;
 }
 
-export function trackingBlocked(state: TrackingStateDocument | null | undefined, now = new Date()) {
+type SubscriptionState = Pick<TrackingStateDocument, 'paused' | 'resumePending' | 'cooldownUntil'>;
+type BackfillState = SubscriptionState & Pick<TrackingStateDocument, 'ignoreThroughSlot'>;
+const subscriptionStateFields = { paused: 1, resumePending: 1, cooldownUntil: 1 } as const;
+
+export function trackingBlocked(state: SubscriptionState | null | undefined, now = new Date()) {
   return Boolean(state?.paused || state?.resumePending || (state?.cooldownUntil && state.cooldownUntil > now));
 }
-export function subscriptionBlocked(state: TrackingStateDocument | null | undefined, now = new Date()) {
+export function subscriptionBlocked(state: SubscriptionState | null | undefined, now = new Date()) {
   // Expired cooldowns subscribe only to establish a fresh live slot, never to replay the pause.
   return Boolean(state?.paused || (state?.cooldownUntil && state.cooldownUntil > now));
 }
@@ -124,12 +128,24 @@ export async function setAccountTrackingPaused(userId: string, paused: boolean, 
 
 export async function eligibleSubscriptionPlan(now = new Date()) {
   const db = await collections();
-  const wallets = await db.wallets.find({ chain: 'solana', deletedAt: null, status: { $ne: 'error' } }).toArray();
+  const wallets = await db.wallets.find<Pick<WalletDocument, 'userId' | 'address'>>(
+    { chain: 'solana', deletedAt: null, status: { $ne: 'error' } },
+    { projection: { _id: 0, userId: 1, address: 1 } },
+  ).toArray();
   const owners = [...new Set(wallets.map(w => w.userId))];
-  const states = new Map((await db.trackingStates.find({ _id: { $in: owners } }).toArray()).map(s => [s._id, s]));
-  const eligible = wallets.filter(w => !subscriptionBlocked(states.get(w.userId), now));
-  const addresses = [...new Set(eligible.map(w => w.address))].sort();
-  const resuming = [...new Set(eligible.filter(w => states.get(w.userId)?.resumePending).map(w => w.userId))].sort();
+  const states = new Map((owners.length
+    ? await db.trackingStates.find<SubscriptionState & { _id: string }>({ _id: { $in: owners } }, { projection: subscriptionStateFields }).toArray()
+    : []).map(s => [s._id, s]));
+  const eligibleAddresses = new Set<string>();
+  const resumingOwners = new Set<string>();
+  for (const wallet of wallets) {
+    const state = states.get(wallet.userId);
+    if (subscriptionBlocked(state, now)) continue;
+    eligibleAddresses.add(wallet.address);
+    if (state?.resumePending) resumingOwners.add(wallet.userId);
+  }
+  const addresses = [...eligibleAddresses].sort();
+  const resuming = [...resumingOwners].sort();
   return { addresses, resuming, fingerprint: JSON.stringify([addresses, resuming]) };
 }
 
@@ -156,10 +172,17 @@ export async function resumeAccountsAtSlot(addresses: string[], slot: number, no
 /** Re-evaluated before every paid history request, including each pagination page. */
 export async function backfillStartSlot(address: string, requestedFrom: number, toSlot: number, now = new Date()) {
   const db = await collections();
-  const wallets = await db.wallets.find({ address, chain: 'solana', deletedAt: null, status: { $ne: 'error' } }).toArray();
+  // Match by the wallet address index, then resolve each owner's state by _id
+  // inside the same command. An owner with no state still permits backfill.
+  const wallets = await db.wallets.aggregate<{ tracking: BackfillState[] }>([
+    { $match: { address, chain: 'solana', deletedAt: null, status: { $ne: 'error' } } },
+    { $lookup: {
+      from: db.trackingStates.collectionName, localField: 'userId', foreignField: '_id', as: 'tracking',
+    } },
+    { $project: { _id: 0, 'tracking.paused': 1, 'tracking.resumePending': 1, 'tracking.cooldownUntil': 1, 'tracking.ignoreThroughSlot': 1 } },
+  ]).toArray();
   let earliest = Infinity;
-  for (const wallet of wallets) {
-    const state = await db.trackingStates.findOne({ _id: wallet.userId });
+  for (const { tracking: [state] } of wallets) {
     if (trackingBlocked(state, now)) continue;
     earliest = Math.min(earliest, Math.max(requestedFrom, (state?.ignoreThroughSlot ?? -1) + 1));
   }

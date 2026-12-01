@@ -185,6 +185,34 @@ describe('per-account transaction limits', () => {
     expect(await db.transactions.countDocuments({ userId: other, txHash: 'shared-new' })).toBe(1);
     expect(await db.rateEvents.countDocuments({ userId: user })).toBe(20);
   });
+  it('finds the earliest eligible shared-wallet slot without replaying a pause or cooldown', async () => {
+    const watch = { address, name: 'Shared', chain: 'solana' as const, status: 'active' as const, createdAt: new Date(0), deletedAt: null };
+    await db.wallets.insertMany([
+      { ...watch, _id: 'shared-other', userId: other, status: 'syncing' },
+      { ...watch, _id: 'error-watch', userId: 'error-owner', status: 'error' },
+      { ...watch, _id: 'deleted-watch', userId: 'deleted-owner', deletedAt: now },
+    ]);
+    await db.trackingStates.insertMany([
+      { _id: user, ignoreThroughSlot: 500, updatedAt: now },
+      { _id: other, ignoreThroughSlot: 300, updatedAt: now },
+    ]);
+    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBe(301);
+    await db.trackingStates.updateOne({ _id: other }, { $set: { paused: true } });
+    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBe(501);
+    await db.trackingStates.updateOne({ _id: user }, { $set: { cooldownUntil: new Date(now.getTime() + 1) } });
+    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBeNull();
+    expect(await quota.backfillStartSlot(address, 10, 500, new Date(now.getTime() + 1))).toBeNull();
+    expect(await quota.backfillStartSlot(address, 510, 1000, new Date(now.getTime() + 1))).toBe(510);
+
+    await db.trackingStates.updateOne({ _id: user }, { $set: { resumePending: true, cooldownUntil: now } });
+    expect(await quota.eligibleSubscriptionPlan(now)).toEqual({
+      addresses: [exclusive, address], resuming: [user], fingerprint: JSON.stringify([[exclusive, address], [user]]),
+    });
+    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBeNull();
+    await db.trackingStates.deleteOne({ _id: other });
+    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBe(1);
+    expect(await quota.backfillStartSlot('not-watched', 1, 1000, now)).toBeNull();
+  });
   it('makes zero paid history calls for paused wallets and stops pagination at cooldown', async () => {
     await quota.setAccountTrackingPaused(user, true);
     await history(exclusive, 1, 1000);
