@@ -37,7 +37,7 @@ Set these as **Encrypted** and **Run Time**:
 
 - [ ] `MONGODB_URI` — the MongoDB bindable URL described above.
 - [ ] `HELIUS_API_KEY` — the paid Helius project API key.
-- [ ] `JUPITER_API_KEY` — optional but recommended for production Telegram `/portfolio` requests. Without it, the bot uses Jupiter's keyless API at its lower rate limit; store a server key as a runtime secret in DigitalOcean when available.
+- [ ] `JUPITER_API_KEY` — optional but recommended for production pricing in transaction alerts and Telegram `/portfolio`. Without it, Jupiter's keyless tier has a lower quota; store a server key as a runtime secret in DigitalOcean when available.
 - [ ] `FIREBASE_SERVICE_ACCOUNT_BASE64` — Base64 encoding of the complete Firebase Admin service-account JSON.
 - [ ] `INTERNAL_JOB_SECRET` — a new unrelated long random secret.
 - [ ] `DEX_LINK_CONFIG_BASE64` — optional Base64-encoded DEX link/referral configuration described below.
@@ -166,6 +166,8 @@ For StakeFast, deploy the web build and verify `https://whoaped.com/staking/`. S
 Mainnet withdrawals require the vendored StakeFast SDK 0.6.0 (10-byte instruction with a 50 bps limit and the mint's canonical fee token account). The API simulates the unsigned transaction and adds an integer-exact quote for the position used to prepare it. The staking page reviews that same transaction before handing it to the wallet. The 0.5% token fee applies only to withdrawal, not to requesting unstake. The StakeFast action fee is 0.002 SOL, separate from network fees and possible token account rent.
 
 The `/portfolio` command and inline Portfolio button need `HELIUS_API_KEY` on the backend. Helius supplies current SOL/SPL/Token-2022 balances and USD prices where available; Jupiter filters tokens to its catalogue and supplies prices when available. With `JUPITER_API_KEY`, the bot also queries Jupiter Price V3; without it, Jupiter token-search requests are paced for the slower keyless tier and Helius prices fill gaps. The bot keeps a two-minute portfolio snapshot so pagination does not reread every wallet. Missing prices are shown as unavailable and are excluded from the estimated USD total; partial wallet reads are explicitly marked.
+
+Transaction balance changes show an optional estimated USD equivalent in Telegram, mobile push previews, and Activity. The worker snapshots Jupiter Price V3 quotes for recently confirmed transactions, caches them briefly, and continues without USD if pricing is unavailable. Historical balances aren’t repriced using today’s prices.
 
 The webhook authenticates Telegram's secret header, validates updates, and durably queues commands in MongoDB before acknowledging them. The stream worker processes commands and notification jobs. Use `/add`, `/wallets`, and `/remove` in a private bot chat. Bare `/add` prompts for a multiline list of `ADDRESS Name` entries; bare `/remove` prompts for a multiline list of addresses (optional names are accepted). Lists can also follow the command directly. Conversation mode persists in MongoDB across worker restarts; `/cancel` exits it. Invalid rows are reported individually. Wallet lists include remove buttons. Each detected transaction is delivered automatically as a chat message; there is no history command. Telegram wallets use a separate `telegram:<chatId>` owner and do not expose mobile wallets. Maximum: 200 wallets per chat, added in batches of up to 100 per message.
 

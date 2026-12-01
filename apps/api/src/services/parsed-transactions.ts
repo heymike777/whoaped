@@ -7,7 +7,10 @@ import { admitAccountTransaction, walletTrackingEligible } from './rate-limits.j
 import { withAccountMutation } from './accounts.js';
 import { enqueueTelegramTransactionGroup } from './telegram.js';
 import { needsNativeReconciliation, reconcileNativeBalanceChanges } from './native-balance-reconciliation.js';
-import { transactionBalanceLines } from './transaction-balances.js';
+import type { NormalizedActivity } from '../chains/types.js';
+import { describeBalanceChanges, formatBalanceChangesUsd, transactionBalanceDeltas } from './transaction-balances.js';
+import { transactionPrices } from './transaction-prices.js';
+import { transactionPushBody } from './transaction-push-format.js';
 
 export async function ingestParsedTransaction(
   transaction: ParsedSolanaTransaction,
@@ -59,17 +62,22 @@ export async function ingestParsedTransaction(
   if (!failed) transaction = await reconcileNativeBalanceChanges(transaction, eligibleWallets.map((wallet) => wallet.address));
   const involvedWallets = failed ? eligibleWallets : eligibleWallets.filter((wallet) => walletHasDirectActivity(transaction, wallet.address));
   if (!involvedWallets.length) return { activities: 0 };
-  const normalizedByWallet = await Promise.all(involvedWallets.map(async (wallet) => ({
-    wallet,
-    activities: await Promise.all((failed ? [{
-      chain: 'solana' as const, txHash: transaction.signature, eventIndex: 0,
-      kind: 'failed' as const, title: 'Transaction failed', detail: 'Execution failed on Solana.',
-      occurredAt: new Date((transaction.blockTime ?? Date.now() / 1000) * 1000),
-      metadata: { failed: true },
-    }] : solanaAdapter.normalize(transaction, wallet.address)).map(enrichActivityMetadata)),
-  })));
+  const deltasByAddress = new Map([...new Set(involvedWallets.map(wallet => wallet.address))]
+    .map(address => [address, transactionBalanceDeltas(transaction, address)]));
+  const [prices, normalizedByWallet] = await Promise.all([
+    transactionPrices([...deltasByAddress.values()].flatMap(({ deltas }) => deltas.map(delta => delta.mint)), transaction.blockTime),
+    Promise.all(involvedWallets.map(async (wallet) => ({
+      wallet,
+      activities: await Promise.all((failed ? [{
+        chain: 'solana' as const, txHash: transaction.signature, eventIndex: 0,
+        kind: 'failed' as const, title: 'Transaction failed', detail: 'Execution failed on Solana.',
+        occurredAt: new Date((transaction.blockTime ?? Date.now() / 1000) * 1000),
+        metadata: { failed: true },
+      }] : solanaAdapter.normalize(transaction, wallet.address)).map(enrichActivityMetadata)),
+    }))),
+  ]);
   // Persist independently of mobile activity classification, including dust and failed transactions.
-  await enqueueTelegramTransactionGroup(normalizedByWallet, transaction);
+  await enqueueTelegramTransactionGroup(normalizedByWallet, transaction, prices);
   if (!normalizedByWallet.some(({ activities }) => activities.length)) return { activities: 0 };
 
   await db.ingestionEvents.updateOne(
@@ -88,12 +96,14 @@ export async function ingestParsedTransaction(
   );
 
   let activities = 0;
-  const insertedByAccount = new Map<string, Array<{ wallet: WalletDocument; title: string; balanceChanges: string[]; transactionId: string }>>();
+  const insertedByAccount = new Map<string, Array<{ wallet: WalletDocument; kind: NormalizedActivity['kind']; title: string; balanceChanges: string[]; transactionId: string }>>();
   for (const { wallet, activities: normalizedActivities } of normalizedByWallet) {
     for (const normalizedActivity of normalizedActivities) {
+      const { lines, mints } = describeBalanceChanges(deltasByAddress.get(wallet.address)!, [normalizedActivity]);
       const activity = { ...normalizedActivity, metadata: { ...normalizedActivity.metadata,
-        balanceChanges: transactionBalanceLines(transaction, wallet.address, [normalizedActivity]),
+        balanceChanges: lines, balanceChangeMints: mints, balanceChangesVersion: 2,
       } };
+      const walletPrices = Object.fromEntries([...new Set(mints)].flatMap(mint => prices[mint] == null ? [] : [[mint, prices[mint]]]));
       const inserted = await withAccountMutation(wallet.userId, async (database, session, accountId) => {
         if (failed && (await database.users.findOne({ _id: accountId }, { session }))?.trackFailedTransactions !== true) return null;
         const original = await database.wallets.findOne({ _id: wallet._id }, { session });
@@ -132,13 +142,14 @@ export async function ingestParsedTransaction(
               chain: activity.chain,
               txHash: activity.txHash,
               eventIndex: activity.eventIndex,
+              ...(Object.keys(walletPrices).length ? { balancePrices: walletPrices } : {}),
               createdAt: new Date(),
             },
           },
           { upsert: true, session },
         );
-        return saved.upsertedCount ? { wallet: currentWallet, accountId, title: activity.title,
-          balanceChanges: activity.metadata.balanceChanges as string[], transactionId } : null;
+        return saved.upsertedCount ? { wallet: currentWallet, accountId, kind: activity.kind, title: activity.title,
+          balanceChanges: formatBalanceChangesUsd(lines, mints, walletPrices), transactionId } : null;
       }, () => null);
       if (inserted) {
         activities += 1;
@@ -156,9 +167,7 @@ export async function ingestParsedTransaction(
     const uniqueWallets = [...new Map(entries.map(entry => [entry.wallet._id, entry])).values()];
     const title = uniqueWallets.length === 1 ? uniqueWallets[0].wallet.name
       : `${uniqueWallets.length} wallets in one transaction`;
-    const body = uniqueWallets.length === 1 ? uniqueWallets[0].title : uniqueWallets
-      .map(entry => `${entry.wallet.name}: ${entry.balanceChanges.slice(0, 2).join(', ')}`)
-      .join(' · ').slice(0, 240);
+    const body = transactionPushBody(uniqueWallets);
     const primary = entries[0];
     const now = new Date();
     const dedupeKey = `${primary.wallet.chain}:${transaction.signature}`;

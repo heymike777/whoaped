@@ -8,6 +8,9 @@ const symbols: Record<string, string> = {
   Es9vMFrzaCERmJfrF4H2FYDshorBZG77ZK1k3m1dAWF: 'USDT',
 };
 const WRAPPED_SOL_MINT = 'So11111111111111111111111111111111111111112';
+type BalanceDelta = { mint: string; amount: bigint; decimals: number; native?: true };
+export type BalancePrices = Readonly<Record<string, number>>;
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 
 function atomic(value: unknown): bigint | undefined {
   if (typeof value === 'bigint') return value;
@@ -24,9 +27,9 @@ function signedAmount(amount: bigint, decimals: number) {
   return `${amount < 0n ? '−' : '+'}${whole}${fraction ? `.${fraction}` : ''}`;
 }
 
-/** Wallet-scoped net changes, independent of instruction/activity classification. */
-export function transactionBalanceLines(transaction: ParsedSolanaTransaction, address: string, activities: NormalizedActivity[]) {
-  const failed = transaction.status === 'error' || transaction.transactionStatus === 'ERROR';
+export function describeBalanceChanges(
+  { deltas, fallback }: ReturnType<typeof transactionBalanceDeltas>, activities: NormalizedActivity[],
+) {
   const labels = { ...symbols };
   for (const activity of activities) {
     const actions = activity.metadata.tokenActions;
@@ -34,10 +37,41 @@ export function transactionBalanceLines(transaction: ParsedSolanaTransaction, ad
     for (const action of actions) {
       const token = action?.token;
       if (typeof token?.mint === 'string' && typeof token.symbol === 'string' && !labels[token.mint]) {
-        labels[token.mint] = token.symbol.replace(/[\r\n]/g, ' ').slice(0, 24);
+        labels[token.mint] = token.symbol.replace(/[()\r\n]/g, ' ').trim().slice(0, 24);
       }
     }
   }
+  return {
+    lines: fallback ? [fallback] : deltas.map(({ mint, amount, decimals, native }) =>
+      `${signedAmount(amount, decimals)} ${native ? 'SOL' : labels[mint] || mint}`),
+    mints: deltas.map(({ mint }) => mint),
+  };
+}
+
+export function formatBalanceChangesUsd(lines: string[], mints: readonly unknown[], prices?: BalancePrices) {
+  if (!prices || lines.length !== mints.length) return lines;
+  return lines.map((line, index) => {
+    const mint = mints[index];
+    if (typeof line !== 'string' || typeof mint !== 'string') return line;
+    const amount = /^[+−-](\d+(?:\.\d+)?)\s/.exec(line)?.[1];
+    const price = prices[mint];
+    if (!amount || !Number.isFinite(price) || price <= 0) return line;
+    const value = Number(amount) * price;
+    if (!Number.isFinite(value) || value <= 0) return line;
+    return `${line} (${value < 0.01 ? '<$0.01' : usd.format(value)})`;
+  });
+}
+
+export function transactionBalanceLines(
+  transaction: ParsedSolanaTransaction, address: string, activities: NormalizedActivity[], prices?: BalancePrices,
+) {
+  const { lines, mints } = describeBalanceChanges(transactionBalanceDeltas(transaction, address), activities);
+  return formatBalanceChangesUsd(lines, mints, prices);
+}
+
+/** Wallet-scoped net changes, independent of instruction/activity classification. */
+export function transactionBalanceDeltas(transaction: ParsedSolanaTransaction, address: string) {
+  const failed = transaction.status === 'error' || transaction.transactionStatus === 'ERROR';
   let native = atomic(transaction.nativeBalanceChanges?.[address])
     ?? atomic(transaction.accountData?.find(account => account.account === address)?.nativeBalanceChange);
   if (native == null) {
@@ -118,17 +152,18 @@ export function transactionBalanceLines(transaction: ParsedSolanaTransaction, ad
       if (transfer.fromUserAccount === address) add(transfer.mint, transfer.rawTokenAmount, transfer.decimals, -1n);
     }
   }
-  const lines: string[] = [];
-  if (native != null && native !== 0n) lines.push(`${signedAmount(native, 9)} SOL`);
+  const deltas: BalanceDelta[] = [];
+  if (native != null && native !== 0n) deltas.push({ mint: WRAPPED_SOL_MINT, amount: native, decimals: 9, native: true });
   for (const [mint, { amount, decimals }] of tokens) {
-    if (amount !== 0n) lines.push(`${signedAmount(amount, decimals)} ${labels[mint] ?? mint}`);
+    if (amount !== 0n) deltas.push({ mint, amount, decimals });
   }
-  if (!lines.length) {
+  if (!deltas.length) {
     const hasAuthoritativeNative = transaction.nativeBalanceChanges?.[address] != null
       || transaction.accountData?.find(account => account.account === address)?.nativeBalanceChange != null;
-    lines.push(!hasAuthoritativeNative && touchedByOpaqueInstruction(transaction, address)
+    const fallback = !hasAuthoritativeNative && touchedByOpaqueInstruction(transaction, address)
       ? 'Balance changes unavailable'
-      : native != null || tokens.size ? 'No balance changes' : 'Balance changes unavailable');
+      : native != null || tokens.size ? 'No balance changes' : 'Balance changes unavailable';
+    return { deltas, fallback };
   }
-  return lines;
+  return { deltas };
 }

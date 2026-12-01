@@ -14,6 +14,7 @@ import { buildTokenActionLinks } from '../config/token-actions.js';
 import { stakingOffer } from '../config/staking.js';
 import { TELEGRAM_STAKING_URL, telegramStakingEnabled, telegramStakingSummary } from './telegram-staking.js';
 import { formatTelegramActivityGroup } from './telegram-activity-format.js';
+import type { BalancePrices } from './transaction-balances.js';
 import { interactionLabel, recordTelegramEvent } from './telegram-analytics.js';
 import { formatPortfolio, getPortfolioSnapshot } from './telegram-portfolio.js';
 import { claimDiscoveryReportChat, formatDiscoveryReport, getDiscoveryCatalog, isDiscoveryReportAdmin } from './kolscan-discovery.js';
@@ -392,8 +393,8 @@ export function telegramNotification(wallet: WalletDocument, transaction: Parsed
 }
 
 type TelegramWalletActivity = { wallet: WalletDocument; activities: NormalizedActivity[] };
-export function telegramGroupNotification(entries: TelegramWalletActivity[], transaction: ParsedSolanaTransaction, addressLabels?: ReadonlyMap<string, string>) {
-  const text = formatTelegramActivityGroup(entries, transaction, addressLabels);
+export function telegramGroupNotification(entries: TelegramWalletActivity[], transaction: ParsedSolanaTransaction, addressLabels?: ReadonlyMap<string, string>, prices?: BalancePrices) {
+  const text = formatTelegramActivityGroup(entries, transaction, addressLabels, prices);
   const buttons: Array<Array<{ text: string; url: string }>> = [];
   const seen = new Set<string>();
   for (const activity of entries.flatMap(entry => entry.activities)) {
@@ -419,7 +420,7 @@ export async function enqueueTelegramTransaction(wallet: WalletDocument, transac
   return enqueueTelegramTransactionGroup([{ wallet, activities }], transaction);
 }
 
-export async function enqueueTelegramTransactionGroup(entries: TelegramWalletActivity[], transaction: ParsedSolanaTransaction) {
+export async function enqueueTelegramTransactionGroup(entries: TelegramWalletActivity[], transaction: ParsedSolanaTransaction, prices?: BalancePrices) {
   const db = await collections();
   const byAccount = new Map<string, TelegramWalletActivity[]>();
   for (const entry of entries) {
@@ -475,7 +476,7 @@ export async function enqueueTelegramTransactionGroup(entries: TelegramWalletAct
     await database.telegramJobs.updateOne({ walletId, txHash: transaction.signature }, { $setOnInsert: {
       _id: randomUUID(), chatId, walletId, walletIds: currentEntries.map(entry => entry.wallet._id), userId: currentAccountId,
       kind: (transaction.status === 'error' || transaction.transactionStatus === 'ERROR') ? 'failed' as const : 'group' as const,
-      txHash: transaction.signature, slot: transaction.slot, ...telegramGroupNotification(currentEntries, transaction, addressLabels),
+      txHash: transaction.signature, slot: transaction.slot, ...telegramGroupNotification(currentEntries, transaction, addressLabels, prices),
       status: 'pending', attempts: 0, availableAt: now, createdAt: now,
     } }, { upsert: true, session });
   }, () => undefined);

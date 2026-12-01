@@ -1,6 +1,11 @@
 import type { TransactionDocument, WalletDocument } from '../db.js';
+import { formatBalanceChangesUsd } from './transaction-balances.js';
 
 export function activityView(transaction: TransactionDocument, wallet?: WalletDocument) {
+  const { balanceChangeMints, ...metadata } = transaction.metadata;
+  if (Array.isArray(balanceChangeMints) && Array.isArray(metadata.balanceChanges)) {
+    metadata.balanceChanges = formatBalanceChangesUsd(metadata.balanceChanges, balanceChangeMints, transaction.balancePrices);
+  }
   return {
     id: transaction._id,
     walletId: transaction.walletId,
@@ -14,6 +19,6 @@ export function activityView(transaction: TransactionDocument, wallet?: WalletDo
     valueUsd: transaction.valueUsd,
     signature: transaction.txHash,
     occurredAt: transaction.occurredAt,
-    metadata: transaction.metadata,
+    metadata,
   };
 }

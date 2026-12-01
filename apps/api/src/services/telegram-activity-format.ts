@@ -1,7 +1,7 @@
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 import type { NormalizedActivity } from '../chains/types.js';
 import type { WalletDocument } from '../db.js';
-import { transactionBalanceLines } from './transaction-balances.js';
+import { transactionBalanceLines, type BalancePrices } from './transaction-balances.js';
 
 type RecordValue = Record<string, unknown>;
 const kindPriority: Record<NormalizedActivity['kind'], number> = {
@@ -157,6 +157,7 @@ export function formatTelegramActivityGroup(
   entries: Array<{ wallet: WalletDocument; activities: NormalizedActivity[] }>,
   transaction: ParsedSolanaTransaction,
   addressLabels: ReadonlyMap<string, string> = new Map(),
+  prices?: BalancePrices,
 ) {
   if (!entries.length) throw new Error('A Telegram transaction needs at least one wallet.');
   const failed = transaction.status === 'error' || transaction.transactionStatus === 'ERROR';
@@ -194,8 +195,8 @@ export function formatTelegramActivityGroup(
   let length = lines.join('\n').length;
   for (const [index, { wallet, activities }] of entries.entries()) {
     const walletLines = entries.length > 1 ? [`<b>${html(limited(wallet.name, 40) || 'Wallet')}</b>  ${addressText(wallet.address)}`] : [];
-    const balances = transactionBalanceLines(transaction, wallet.address, activities).slice(0, 8);
-    walletLines.push(...balances.map(line => `• <code>${html(limited(line, 100))}</code>`));
+    const balances = transactionBalanceLines(transaction, wallet.address, activities, prices).slice(0, 8);
+    walletLines.push(...balances.map(line => `• <code>${html(limited(line, 140))}</code>`));
     const addedLength = 1 + walletLines.join('\n').length;
     // Keep the 4,000-character delivery cap from cutting a wallet address or HTML entity in half.
     if (length + addedLength > 3950) {

@@ -70,6 +70,7 @@ export type TransactionDocument = {
   valueUsd?: number;
   occurredAt: Date;
   metadata: Record<string, unknown>;
+  balancePrices?: Record<string, number>;
   suppressed?: boolean;
   mergedIntoTransactionId?: string;
   createdAt: Date;

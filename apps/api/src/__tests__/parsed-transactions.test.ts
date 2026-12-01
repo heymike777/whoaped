@@ -9,7 +9,10 @@ const mocks = vi.hoisted(() => ({
   usersFind: vi.fn(),
   userFindOne: vi.fn(),
   admit: vi.fn(),
+  prices: vi.fn(),
 }));
+
+vi.mock('../services/transaction-prices.js', () => ({ transactionPrices: mocks.prices }));
 
 vi.mock('../db.js', () => ({
   hasDatabase: () => false,
@@ -37,6 +40,7 @@ vi.mock('../services/rate-limits.js', () => ({
 
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 import { ingestParsedTransaction } from '../services/parsed-transactions.js';
+import { activityView } from '../services/activity-view.js';
 
 const walletAddress = '7V4Qz8VvTtKrpWLDPKyPYxMcBoQvfHBkHjx1hq4hGQPe';
 
@@ -57,6 +61,7 @@ function transaction(overrides: Partial<ParsedSolanaTransaction> = {}): ParsedSo
 describe('parsed transaction ingestion', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.prices.mockResolvedValue({});
     mocks.walletFind.mockReturnValue({ toArray: vi.fn().mockResolvedValue([{
       _id: 'wallet-1', userId: 'user-1', name: 'Main', address: walletAddress,
     }]) });
@@ -109,6 +114,26 @@ describe('parsed transaction ingestion', () => {
       expect.objectContaining({ $set: expect.objectContaining({ kind: 'balance' }) }),
       { upsert: true },
     );
+  });
+
+  it('uses the same wallet net estimate in the stored Activity snapshot and mobile push', async () => {
+    const sol = 'So11111111111111111111111111111111111111112';
+    const blockTime = Math.floor(Date.now() / 1000);
+    mocks.prices.mockResolvedValue({ [sol]: 100 });
+    await ingestParsedTransaction(transaction({ blockTime, feePayer: walletAddress, fee: 5000 }), { provider: 'helius-parsed-stream' });
+    expect(mocks.prices).toHaveBeenCalledWith([sol], blockTime);
+    const [, { $set, $setOnInsert }] = mocks.transactionUpdateOne.mock.calls[0];
+    expect($setOnInsert.balancePrices).toEqual({ [sol]: 100 });
+    expect($set.metadata.balanceChanges).toEqual(['−1.000005 SOL']);
+    const view = activityView({ ...$setOnInsert, ...$set });
+    expect(view.metadata.balanceChanges).toEqual(['−1.000005 SOL ($100.00)']);
+    expect(view.metadata).not.toHaveProperty('balanceChangeMints');
+    expect(mocks.notificationUpdateOne).toHaveBeenCalledWith(
+      expect.anything(),
+      { $setOnInsert: expect.objectContaining({ body: '−1.000005 SOL ($100.00)' }) },
+      expect.anything(),
+    );
+    expect($set).not.toHaveProperty('balancePrices'); // A later replay must not overwrite the original quote.
   });
 
   it('ignores failed transactions when opt-in is off', async () => {

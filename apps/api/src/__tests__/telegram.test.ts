@@ -92,6 +92,20 @@ describe('Telegram tracker', () => {
     expect(notification.text).not.toContain('Slot:');
     expect(notification.text).toContain(`<b>Whale</b>  <a href="https://solscan.io/account/${wallet.address}">7V4Qz8…hGQPe</a>`);
   });
+  it('adds known USD estimates for each token, escaping the sub-cent marker in Telegram HTML', () => {
+    const sol = 'So11111111111111111111111111111111111111112';
+    const usdc = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    const note = telegramGroupNotification([{ wallet, activities: [activity] }], {
+      ...transaction, nativeBalanceChanges: { [address]: -5000 },
+      tokenTransfers: [
+        { mint: usdc, toUserAccount: address, rawTokenAmount: '25000000', decimals: 6 },
+        { mint: address, toUserAccount: address, rawTokenAmount: '3', decimals: 0 },
+      ],
+    }, undefined, { [sol]: 100, [usdc]: 0.999 }).text;
+    expect(note).toContain('• <code>−0.000005 SOL (&lt;$0.01)</code>');
+    expect(note).toContain('• <code>+25 USDC ($24.98)</code>');
+    expect(note).toContain('• <code>+3 TEST</code>');
+  });
   it('retains generic and failed transactions', async () => {
     mocks.walletFind.mockResolvedValue(wallet);
     await enqueueTelegramTransaction(wallet, { ...transaction, status: 'error' }, []);
