@@ -5,7 +5,7 @@ const mocks = vi.hoisted(() => ({
   walletFind: vi.fn(),
   walletInsertOne: vi.fn(),
   walletUpdateOne: vi.fn(),
-  transactionCountDocuments: vi.fn(),
+  transactionAggregate: vi.fn(),
 }));
 
 vi.mock('../db.js', () => ({
@@ -16,7 +16,7 @@ vi.mock('../db.js', () => ({
       insertOne: mocks.walletInsertOne,
       updateOne: mocks.walletUpdateOne,
     },
-    transactions: { countDocuments: mocks.transactionCountDocuments },
+    transactions: { aggregate: mocks.transactionAggregate },
   }),
 }));
 
@@ -58,24 +58,33 @@ describe('wallet routes', () => {
     });
   });
 
-  it('returns a transaction count for the last 24 hours with each wallet', async () => {
+  it('returns a count for each wallet from one grouped query, defaulting missing counts to zero', async () => {
     const wallet = {
       _id: 'wallet-1', userId: 'user-1', name: 'Main', address, chain: 'solana',
       status: 'active', createdAt: new Date('2026-01-01T00:00:00Z'),
     };
-    const cursor = { sort: vi.fn().mockReturnThis(), toArray: vi.fn().mockResolvedValue([wallet]) };
+    const cursor = { sort: vi.fn().mockReturnThis(), toArray: vi.fn().mockResolvedValue([wallet, { ...wallet, _id: 'wallet-2' }]) };
     mocks.walletFind.mockReturnValue(cursor);
-    mocks.transactionCountDocuments.mockResolvedValue(3);
+    mocks.transactionAggregate.mockReturnValue({ toArray: vi.fn().mockResolvedValue([{ _id: 'wallet-1', count: 3 }]) });
 
     const response = await app.request('/v1/wallets');
 
     expect(response.status).toBe(200);
-    expect(mocks.transactionCountDocuments).toHaveBeenCalledWith({
-      walletId: 'wallet-1', occurredAt: { $gte: expect.any(Date) }, suppressed: { $ne: true },
-    });
+    expect(mocks.transactionAggregate).toHaveBeenCalledExactlyOnceWith([
+      { $match: { walletId: { $in: ['wallet-1', 'wallet-2'] }, occurredAt: { $gte: expect.any(Date) }, suppressed: { $ne: true } } },
+      { $group: { _id: '$walletId', count: { $sum: 1 } } },
+    ]);
     await expect(response.json()).resolves.toMatchObject({
-      data: [{ id: 'wallet-1', transactionCount24h: 3 }],
+      data: [{ id: 'wallet-1', transactionCount24h: 3 }, { id: 'wallet-2', transactionCount24h: 0 }],
     });
+  });
+
+  it('skips the aggregation for an empty watchlist', async () => {
+    mocks.walletFind.mockReturnValue({ sort: vi.fn().mockReturnThis(), toArray: vi.fn().mockResolvedValue([]) });
+    const response = await app.request('/v1/wallets');
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ data: [] });
+    expect(mocks.transactionAggregate).not.toHaveBeenCalled();
   });
 
   it('rejects an already tracked wallet instead of renaming it', async () => {

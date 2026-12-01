@@ -97,7 +97,7 @@ describe('parsed transaction ingestion', () => {
       { upsert: true },
     );
     expect(mocks.notificationUpdateOne).toHaveBeenCalledWith(
-      expect.objectContaining({ deviceTokenId: 'device-1' }),
+      { deviceTokenId: 'device-1', dedupeKey: { $eq: 'solana:stream-signature', $type: 'string' } },
       expect.objectContaining({ $setOnInsert: expect.objectContaining({ status: 'pending' }) }),
       { upsert: true },
     );

@@ -272,17 +272,20 @@ app.get('/v1/wallets', async (context) => {
     userId: context.get('userId'), deletedAt: null,
   }).sort({ createdAt: -1 }).toArray();
   const since = new Date(Date.now() - 24 * 60 * 60 * 1_000);
-  const rows = await Promise.all(wallets.map(async (wallet) => ({
+  const counts = wallets.length ? await db.transactions.aggregate<{ _id: string; count: number }>([
+    { $match: { walletId: { $in: wallets.map(wallet => wallet._id) }, occurredAt: { $gte: since }, suppressed: { $ne: true } } },
+    { $group: { _id: '$walletId', count: { $sum: 1 } } },
+  ]).toArray() : [];
+  const countByWallet = new Map(counts.map(({ _id, count }) => [_id, count]));
+  const rows = wallets.map((wallet) => ({
     id: wallet._id,
     name: wallet.name,
     address: wallet.address,
     chain: wallet.chain,
     status: wallet.status,
     createdAt: wallet.createdAt,
-    transactionCount24h: await db.transactions.countDocuments({
-      walletId: wallet._id, occurredAt: { $gte: since }, suppressed: { $ne: true },
-    }),
-  })));
+    transactionCount24h: countByWallet.get(wallet._id) ?? 0,
+  }));
   return context.json({ data: rows });
 });
 

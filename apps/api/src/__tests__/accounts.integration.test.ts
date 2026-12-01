@@ -52,6 +52,22 @@ async function pendingLink() {
 }
 
 describe('atomic Telegram account linking (real MongoDB replica set)', () => {
+  it('counts only visible activity within 24 hours for the authenticated watchlist', async () => {
+    const recent = new Date(Date.now() - 60_000);
+    const row = { userId: source, walletId: 'mobile-shared', chain: 'solana', eventIndex: 0, slot: 1,
+      kind: 'balance', title: 'Balance change', detail: '', occurredAt: recent, metadata: {}, createdAt: recent } as const;
+    await db.transactions.insertMany([
+      { ...row, _id: 'recent-1', txHash: 'recent-1' },
+      { ...row, _id: 'recent-2', txHash: 'recent-2', suppressed: false },
+      { ...row, _id: 'hidden', txHash: 'hidden', suppressed: true },
+      { ...row, _id: 'previous-day', txHash: 'previous-day', occurredAt: new Date(Date.now() - 25 * 60 * 60_000) },
+      { ...row, _id: 'outside-account', txHash: 'outside-account', userId: 'someone-else', walletId: 'other-wallet' },
+    ]);
+    const response = await app.request('/v1/wallets', { headers: { Authorization: 'Bearer mobile-token' } });
+    expect(response.status).toBe(200);
+    const { data } = await response.json() as { data: { id: string; transactionCount24h: number }[] };
+    expect(Object.fromEntries(data.map(wallet => [wallet.id, wallet.transactionCount24h]))).toEqual({ 'mobile-shared': 2, 'mobile-only': 0 });
+  });
   it('shares finalized staking PRO with Telegram when the bot rollout is enabled', async () => {
     vi.stubEnv('STAKEFAST_DEVNET_ENABLED', 'false');
     vi.stubEnv('TELEGRAM_STAKING_ENABLED', 'false');

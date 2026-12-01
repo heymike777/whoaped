@@ -125,6 +125,20 @@ describe('per-account transaction limits', () => {
     expect(push?.body).toContain('Exclusive:');
     expect(await db.notificationJobs.countDocuments({ dedupeKey: 'solana:internal-transfer' })).toBe(1);
   });
+  it('does not enqueue a second push when the same transaction is later ingested for another wallet', async () => {
+    const tx = {
+      signature: 'separate-deliveries', slot: 502, accountKeys: [address, exclusive],
+      feePayer: address, fee: 5000,
+      nativeTransfers: [{ fromUserAccount: address, toUserAccount: exclusive, amount: 100_000_000 }],
+    };
+    await ingest(tx, { provider: 'helius-parsed-stream', watchedAddresses: [address] });
+    const first = await db.notificationJobs.findOne({ dedupeKey: 'solana:separate-deliveries' });
+    expect(first?.deviceTokenId).toBe('phone');
+    await ingest(tx, { provider: 'helius-parsed-events', watchedAddresses: [exclusive] });
+    expect(await db.transactions.countDocuments({ userId: user, txHash: tx.signature })).toBe(2);
+    const pushes = await db.notificationJobs.find({ dedupeKey: 'solana:separate-deliveries' }).toArray();
+    expect(pushes.map(job => job._id)).toEqual([first?._id]);
+  });
   it('keeps a shared address for another account, but never ingests or backfills the paused account', async () => {
     await db.wallets.insertOne({ _id: 'shared-other', userId: other, address, name: 'Other', chain: 'solana', status: 'active', createdAt: new Date(0), deletedAt: null });
     await seed(20); await quota.admitAccountTransaction(user, 'over-limit', 500, now);

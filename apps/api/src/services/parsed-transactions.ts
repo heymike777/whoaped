@@ -172,7 +172,8 @@ export async function ingestParsedTransaction(
     const now = new Date();
     const dedupeKey = `${primary.wallet.chain}:${transaction.signature}`;
     for (const device of deviceTokens) await database.notificationJobs.updateOne(
-      { deviceTokenId: device._id, dedupeKey },
+      // Include the partial index predicate so a new key doesn't scan the device's history.
+      { deviceTokenId: device._id, dedupeKey: { $eq: dedupeKey, $type: 'string' } },
       { $setOnInsert: {
         _id: randomUUID(), userId: accountId, deviceTokenId: device._id, dedupeKey,
         transactionId: primary.transactionId, ...(failed ? { failedTransaction: true } : {}),
