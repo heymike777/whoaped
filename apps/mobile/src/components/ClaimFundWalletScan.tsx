@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { claimAmountAt, claimAmounts, claimSummary, sortClaimWallets, type ClaimAmount } from '../lib/claimAmounts';
 import {
   claimFundWallets, formatClaimFundAsset, scanClaimFund, type ClaimScanProgress, type ClaimWalletResult,
 } from '../lib/claimFundScan';
@@ -27,6 +28,20 @@ export function ClaimFundWalletScan({ wallets }: { wallets: readonly Wallet[] })
   const [running, setRunning] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [sortMint, setSortMint] = useState<string>();
+  const [hideEmpty, setHideEmpty] = useState(false);
+  const [assetLimit, setAssetLimit] = useState(4);
+  const ranked = useMemo(() => results.map(result => ({ result, balance: claimAmounts(result.positions) })), [results]);
+  const summary = useMemo(() => claimSummary(ranked.map(item => item.balance)), [ranked]);
+  const filtered = useMemo(() => {
+    const visible = hideEmpty ? ranked.filter(({ result, balance }) =>
+      result.status !== 'complete' || balance.found > 0 || balance.unknown) : ranked;
+    return sortClaimWallets(visible, sortMint);
+  }, [ranked, hideEmpty, sortMint]);
+  const hidden = ranked.length - filtered.length;
+  const sortedAsset = summary.totals.find(asset => asset.mint === sortMint);
+  const assetsShown = summary.totals.slice(0, assetLimit);
+  if (sortedAsset && !assetsShown.some(asset => asset.mint === sortMint)) assetsShown.push(sortedAsset);
 
   useEffect(() => () => {
     const active = request.current;
@@ -41,6 +56,8 @@ export function ClaimFundWalletScan({ wallets }: { wallets: readonly Wallet[] })
     setTotal(eligible.length);
     setResults([]);
     setExpanded(new Set());
+    setSortMint(undefined);
+    setAssetLimit(4);
     setProgress(undefined);
     setStopped(false);
     setRunning(true);
@@ -103,28 +120,64 @@ export function ClaimFundWalletScan({ wallets }: { wallets: readonly Wallet[] })
                   <X size={22} color={colors.text} />
                 </Pressable>
               </View>
-              <View style={styles.progressCard}>
-                <Text accessibilityLiveRegion="polite" style={styles.progressLabel}>{scanStatus} · {finished} of {total}</Text>
-                <View accessibilityRole="progressbar" accessibilityLabel="Wallet scan progress"
-                  accessibilityValue={{ min: 0, max: Math.max(1, total), now: finished }} style={styles.track}>
-                  <View style={[styles.fill, { width: `${total ? 100 * finished / total : 0}%` }]} />
-                </View>
-                {running && !stopped && progress && <Text style={styles.note}>{currentPhase} · {progress.index + 1}/{total} · {progress.current.name}</Text>}
-                {!running && gaps > 0 && <Text style={styles.warning}>{gaps} {gaps === 1 ? 'wallet has' : 'wallets have'} an incomplete or failed check.</Text>}
-                <Text style={styles.note}>Amounts are checked live. Discovery of new sources can lag the Claim Fund index, and some protocol pages or recovery options are only available on claim.fund.</Text>
-                {running && !stopped && <Pressable accessibilityRole="button" onPress={cancel} style={styles.stop}>
-                  <Text style={styles.buttonText}>Stop scan</Text>
-                </Pressable>}
-              </View>
               <FlatList
-                data={results}
-                keyExtractor={result => result.wallet.address}
+                data={filtered}
+                keyExtractor={({ result }) => result.wallet.address}
                 contentContainerStyle={styles.results}
-                renderItem={({ item }) => <ResultCard result={item} expanded={expanded.has(item.wallet.address)}
+                ListHeaderComponent={<View style={styles.listHeader}>
+                  <View style={styles.progressCard}>
+                    <Text accessibilityLiveRegion="polite" style={styles.progressLabel}>{scanStatus} · {finished} of {total}</Text>
+                    <View accessibilityRole="progressbar" accessibilityLabel="Wallet scan progress"
+                      accessibilityValue={{ min: 0, max: Math.max(1, total), now: finished }} style={styles.track}>
+                      <View style={[styles.fill, { width: `${total ? 100 * finished / total : 0}%` }]} />
+                    </View>
+                    {running && !stopped && progress && <Text style={styles.note}>{currentPhase} · {progress.index + 1}/{total} · {progress.current.name}</Text>}
+                    {!running && gaps > 0 && <Text style={styles.warning}>{gaps} {gaps === 1 ? 'wallet has' : 'wallets have'} an incomplete or failed check.</Text>}
+                    <Text style={styles.note}>Amounts are checked live. Discovery of new sources can lag the Claim Fund index, and some protocol pages or recovery options are only available on claim.fund.</Text>
+                    {running && !stopped && <Pressable accessibilityRole="button" onPress={cancel} style={styles.stop}>
+                      <Text style={styles.buttonText}>Stop scan</Text>
+                    </Pressable>}
+                  </View>
+                  {!!results.length && <View style={styles.summaryCard}>
+                    <Text accessibilityRole="header" style={styles.walletName}>Total unclaimed found</Text>
+                    <Text style={styles.note}>{summary.positions} {summary.positions === 1 ? 'position' : 'positions'} across {summary.fundedWallets} {summary.fundedWallets === 1 ? 'wallet' : 'wallets'}{running && !stopped ? ' so far' : ''}</Text>
+                    {!!summary.totals.length && <>
+                      <Text style={styles.note}>{sortedAsset ? `Sorted by ${sortedAsset.label} · highest first` : 'Tap a token to sort wallets by amount.'}</Text>
+                      {assetsShown.map(({ mint, label, ...amount }) => (
+                        <Pressable key={mint} accessibilityRole="button" accessibilityLabel={`Sort by ${label}`}
+                          accessibilityState={{ selected: sortMint === mint }}
+                          onPress={() => setSortMint(current => current === mint ? undefined : mint)}
+                          style={({ pressed }) => [styles.asset, sortMint === mint && styles.assetSelected, pressed && styles.pressed]}>
+                          <Text style={styles.assetAmount}>{formatClaimFundAsset({ ...amount, mint, symbol: label })}</Text>
+                          <Text style={styles.note}>{sortMint === mint ? '↓' : '↕'}</Text>
+                        </Pressable>
+                      ))}
+                      {assetsShown.length < summary.totals.length && <Pressable accessibilityRole="button"
+                        onPress={() => setAssetLimit(value => value + 8)} style={styles.stop}>
+                        <Text style={styles.buttonText}>Show more tokens ({summary.totals.length - assetsShown.length})</Text>
+                      </Pressable>}
+                    </>}
+                    <Pressable accessibilityRole="switch" accessibilityLabel="Hide empty wallets"
+                      accessibilityState={{ checked: hideEmpty }} onPress={() => setHideEmpty(value => !value)}
+                      style={styles.filter}>
+                      <View style={styles.filterLabel}>
+                        <Text style={styles.buttonText}>Hide empty wallets</Text>
+                        {hidden > 0 && <Text style={styles.note}>{hidden} {hidden === 1 ? 'wallet' : 'wallets'} hidden</Text>}
+                      </View>
+                      <View style={[styles.switchTrack, hideEmpty && styles.switchTrackOn]}>
+                        <View style={styles.switchThumb} />
+                      </View>
+                    </Pressable>
+                  </View>}
+                </View>}
+                ListEmptyComponent={hidden > 0 ? <Text style={styles.note}>No wallets match this filter. Turn it off to see empty wallets.</Text> : null}
+                renderItem={({ item: { result, balance } }) => <ResultCard result={result}
+                  sortedAmount={sortedAsset ? claimAmountAt(balance, sortedAsset.mint) : undefined}
+                  expanded={expanded.has(result.wallet.address)}
                   toggle={() => setExpanded(current => {
                     const next = new Set(current);
-                    if (next.has(item.wallet.address)) next.delete(item.wallet.address);
-                    else next.add(item.wallet.address);
+                    if (next.has(result.wallet.address)) next.delete(result.wallet.address);
+                    else next.add(result.wallet.address);
                     return next;
                   })} />}
               />
@@ -136,7 +189,9 @@ export function ClaimFundWalletScan({ wallets }: { wallets: readonly Wallet[] })
   );
 }
 
-function ResultCard({ result, expanded, toggle }: { result: ClaimWalletResult; expanded: boolean; toggle: () => void }) {
+function ResultCard({ result, sortedAmount, expanded, toggle }: {
+  result: ClaimWalletResult; sortedAmount?: ClaimAmount; expanded: boolean; toggle: () => void;
+}) {
   const { styles } = useThemedStyles(createStyles);
   const { wallet, status, positions, checkedAt, discoveryAt, warnings, sources, error } = result;
   const statusLabel = status === 'checking' ? 'Checking more pages' : status === 'partial' ? 'Partial result'
@@ -147,6 +202,10 @@ function ResultCard({ result, expanded, toggle }: { result: ClaimWalletResult; e
       <Text style={styles.address} accessibilityLabel={wallet.address}>{shortAddress(wallet.address)}</Text>
       <Text style={[styles.status, (status === 'partial' || status === 'failed') && styles.warning]}>{statusLabel}
         {positions.length > 0 ? ` · ${positions.length} ${positions.length === 1 ? 'position' : 'positions'}` : ''}</Text>
+      {sortedAmount && <Text style={styles.amount}>
+        {status === 'complete' ? 'Unclaimed: ' : 'Found so far: '}
+        {formatClaimFundAsset({ ...sortedAmount, symbol: sortedAmount.symbol || sortedAmount.mint })}
+      </Text>}
       {error && <Text style={styles.note}>{error}</Text>}
       {status === 'partial' && !positions.length && <Text style={styles.note}>No positions returned yet. This does not mean there are no claims.</Text>}
       {checkedAt && <Text style={styles.note}>Balance check: {localDate(checkedAt)}</Text>}
@@ -182,7 +241,19 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   progressLabel: { color: colors.text, fontFamily: typography.semibold, fontSize: 16 },
   track: { height: 4, borderRadius: 4, backgroundColor: colors.borderStrong, overflow: 'hidden' },
   fill: { height: '100%', backgroundColor: colors.primary },
-  results: { paddingVertical: 12, gap: 8 },
+  results: { paddingBottom: 16, gap: 8 },
+  listHeader: { gap: 12, marginBottom: 4 },
+  summaryCard: { gap: 8, padding: 16, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  asset: { minHeight: 44, paddingHorizontal: 12, paddingVertical: 8, flexDirection: 'row', alignItems: 'center',
+    justifyContent: 'space-between', gap: 8, borderRadius: 8, borderWidth: 1, borderColor: colors.border },
+  assetSelected: { backgroundColor: colors.surfaceRaised, borderColor: colors.borderStrong },
+  assetAmount: { flexShrink: 1, color: colors.text, fontSize: 14, fontFamily: typography.mono },
+  filter: { minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, paddingVertical: 4 },
+  filterLabel: { flexShrink: 1, gap: 4 },
+  switchTrack: { width: 44, height: 24, padding: 4, borderRadius: 12, justifyContent: 'center',
+    alignItems: 'flex-start', backgroundColor: colors.borderStrong },
+  switchTrackOn: { backgroundColor: colors.primary, alignItems: 'flex-end' },
+  switchThumb: { width: 16, height: 16, borderRadius: 8, backgroundColor: colors.surface },
   card: { gap: 4, padding: 16, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
   walletName: { color: colors.text, fontFamily: typography.semibold, fontSize: 16 },
   address: { color: colors.textMuted, fontFamily: typography.mono, fontSize: 12 },

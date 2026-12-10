@@ -9,19 +9,118 @@ const two = { address: '7V4Qz8VvTtKrpWLDPKyPYxMcBoQvfHBkHjx1hq4hGQPe', name: 'Wa
 const partial: ClaimLookup = { status: 'partial', positions: [], warnings: ['Source was slow'], sources: [['orca', 'paginated']] };
 const complete: ClaimLookup = { status: 'complete', positions: [], warnings: [], sources: [] };
 
-it('keeps pages below Telegram limits and distinguishes partial, failed and complete empty wallets', () => {
+it('keeps pages below Telegram limits and preserves partial, failed and unknown-amount wallets', () => {
+  const zero = { mint: 'SOL', symbol: 'SOL', decimals: 9, raw: '0' };
   const pages = claimResultPages([
-    { wallet: one, lookup: partial }, { wallet: two, lookup: complete },
+    { wallet: one, lookup: partial }, { wallet: { ...two, name: 'Confirmed Empty' }, lookup: complete },
+    { wallet: { ...two, name: 'Zero Rewards' }, lookup: { ...complete, positions: [
+      { protocol: 'Pump.fun', assets: [], rewardAssets: [zero] },
+    ] } },
+    { wallet: { ...two, name: 'Unknown Amount' }, lookup: { ...complete, positions: [
+      { protocol: 'Pump.fun', assets: [], rewardAssets: [] },
+    ] } },
     ...Array.from({ length: 200 }, () => ({ wallet: two, lookup: {
       ...complete, status: 'failed' as const, error: 'Could not reach Claim Fund.',
     } })),
   ]);
   expect(pages.length).toBeGreaterThan(1);
-  expect(pages.every(text => text.length <= 3000)).toBe(true);
+  expect(pages.every(text => text.length <= 2800)).toBe(true);
   expect(pages[0]).toContain('Partial result\nNo positions returned; some sources were not fully checked.');
   expect(pages[0]).toContain('orca: more pages on Claim Fund');
-  expect(pages[0]).toContain('Nothing found');
+  expect(pages.join('\n')).not.toMatch(/Confirmed Empty|Zero Rewards|Nothing found/);
+  expect(pages[0]).toContain('Claim amount unavailable');
   expect(pages[0]).toContain('Could not check');
+});
+
+it('keeps a large scan in one message, navigates result pages and reports the empty count as a footer', async () => {
+  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const empties = Array.from({ length: 116 }, (_, i) => ({
+    address: `${'1'.repeat(31)}${alphabet[1 + Math.floor(i / 58)]}${alphabet[i % 58]}`, name: `Empty address ${i + 1}`,
+  }));
+  const rows = [one, ...empties, two];
+  const db = { wallets: { find: () => ({ toArray: async () => rows }) },
+    telegramChats: { findOne: async () => ({ userId: 'owner' }) } } as unknown as Collections;
+  const call = vi.fn().mockResolvedValue({ message_id: 12 });
+  const sol = { mint: 'So11111111111111111111111111111111111111112', symbol: 'SOL', decimals: 9, raw: '1000000000' };
+  const funded = { ...complete, positions: Array.from({ length: 50 }, (_, i) => ({
+    protocol: 'Pump.fun', name: `Creator fees ${i + 1} ${'x'.repeat(109)}`, assets: [sol], rewardAssets: [],
+  })) };
+  const lookup = vi.fn<typeof lookupClaimFund>().mockImplementation(async address =>
+    address === one.address ? funded : address === two.address ? partial : complete);
+  const app = createTelegramClaimScans({ call: call as typeof telegramCall, lookup, resolveAccount: async id => id });
+  const latest = () => call.mock.calls.at(-1)?.[1];
+  const button = (label: string) => latest().reply_markup.inline_keyboard.flat()
+    .find((button: { text: string }) => button.text === label).callback_data as string;
+  await app.start(db, '1', 'owner', vi.fn());
+  await vi.waitFor(() => expect(latest().text).toContain('Scan finished (118/118)'));
+  expect(latest().text).toMatch(/Results 1\/[2-9]/);
+  expect(latest().text).toContain('Total unclaimed found: 50 positions across 1 wallet');
+  expect(latest().text).toContain('1 incomplete or failed wallet check.');
+  expect(latest().text.endsWith('And 116 empty wallets.')).toBe(true);
+  expect(app.action(db, '1', 'owner', button('Next →'))).toBe(true);
+  await vi.waitFor(() => expect(latest().text).toMatch(/Results 2\/[2-9]/));
+  expect(latest().text.endsWith('And 116 empty wallets.')).toBe(true);
+  expect(app.action(db, '1', 'owner', button('← Previous'))).toBe(true);
+  await vi.waitFor(() => expect(latest().text).toMatch(/Results 1\/[2-9]/));
+  const messages = call.mock.calls;
+  expect(messages.filter(([method]) => method === 'sendMessage')).toHaveLength(1);
+  expect(messages.every(([method, payload]) => method === 'sendMessage' || payload.message_id === 12)).toBe(true);
+  expect(messages.every(([, payload]) => payload.text.length <= 4096)).toBe(true);
+  expect(messages.filter(([, payload]) => payload.text.includes('Results ')).every(([, payload]) =>
+    !payload.text.slice(payload.text.indexOf('Results ')).includes('Empty address'))).toBe(true);
+  expect(lookup).toHaveBeenCalledTimes(118);
+});
+
+it('shows only a summary for a fully empty scan, without a results page or wallet names', async () => {
+  const db = { wallets: { find: () => ({ toArray: async () => [one, two] }) },
+    telegramChats: { findOne: async () => ({ userId: 'owner' }) } } as unknown as Collections;
+  const call = vi.fn().mockResolvedValue({ message_id: 12 });
+  const lookup = vi.fn<typeof lookupClaimFund>().mockResolvedValue(complete);
+  const app = createTelegramClaimScans({ call: call as typeof telegramCall, lookup, resolveAccount: async id => id });
+  await app.start(db, '1', 'owner', vi.fn());
+  await vi.waitFor(() => expect(call.mock.calls.at(-1)?.[1].text).toContain('Scan finished (2/2)'));
+  const payload = call.mock.calls.at(-1)?.[1];
+  expect(payload.text).toContain('No unclaimed balances found.');
+  expect(payload.text.endsWith('And 2 empty wallets.')).toBe(true);
+  expect(payload.text).not.toMatch(/Results |Wallet One|Wallet Two/);
+  expect(payload.reply_markup.inline_keyboard).toEqual([]);
+});
+
+it('totals fees and rewards by mint and sorts wallet results via Telegram without a new scan', async () => {
+  const sol = { mint: 'So11111111111111111111111111111111111111112', symbol: 'WSOL', decimals: 9 };
+  const bonk = { mint: 'bonk', symbol: 'BONK', decimals: 0 };
+  const db = { wallets: { find: () => ({ toArray: async () => [one, two] }) },
+    telegramChats: { findOne: async () => ({ userId: 'owner' }) } } as unknown as Collections;
+  const call = vi.fn().mockResolvedValue({ message_id: 12 });
+  const lookup = vi.fn<typeof lookupClaimFund>()
+    .mockResolvedValueOnce({ ...complete, positions: [{ protocol: 'Pump.fun',
+      assets: [{ ...sol, raw: '1000000000' }], rewardAssets: [{ ...bonk, raw: '9007199254740993' }] }] })
+    .mockResolvedValueOnce({ ...partial, positions: [{ protocol: 'Pump.fun',
+      assets: [{ ...sol, raw: '2000000001' }], rewardAssets: [{ ...bonk, raw: '3' }] }] });
+  const app = createTelegramClaimScans({ call: call as typeof telegramCall, lookup, resolveAccount: async id => id });
+  const payload = () => call.mock.calls.at(-1)?.[1];
+  const button = (label: string) => payload().reply_markup.inline_keyboard.flat()
+    .find((button: { text: string }) => button.text === label).callback_data as string;
+  await app.start(db, '1', 'owner', vi.fn());
+  await vi.waitFor(() => expect(payload().text).toContain('Scan finished (2/2)'));
+  expect(payload().text).toContain('Total unclaimed found: 2 positions across 2 wallets');
+  expect(payload().text).toContain('3.000000001 SOL');
+  expect(payload().text).toContain('9,007,199,254,740,996 BONK');
+  expect(app.action(db, '1', 'owner', button('Token totals & sort'))).toBe(true);
+  await vi.waitFor(() => expect(payload().text).toContain('Token totals 1/1'));
+  const sortSol = button('SOL');
+  expect(Buffer.byteLength(sortSol)).toBeLessThanOrEqual(64);
+  expect(app.action(db, '1', 'wrong-owner', sortSol)).toBe(false);
+  expect(app.action(db, '1', 'owner', sortSol)).toBe(true);
+  await vi.waitFor(() => expect(payload().text).toContain('Sorted by SOL · highest first'));
+  expect(payload().text.indexOf('Wallet Two')).toBeLessThan(payload().text.indexOf('Wallet One'));
+  expect(payload().text).toContain('Found so far: 2.000000001 SOL');
+  expect(app.action(db, '1', 'owner', button('Token totals & sort'))).toBe(true);
+  await vi.waitFor(() => expect(payload().text).toContain('Token totals 1/1'));
+  expect(app.action(db, '1', 'owner', button('Scan order'))).toBe(true);
+  await vi.waitFor(() => expect(payload().text).toContain('Results 1/1'));
+  expect(payload().text.indexOf('Wallet One')).toBeLessThan(payload().text.indexOf('Wallet Two'));
+  expect(lookup).toHaveBeenCalledTimes(2);
 });
 
 it('returns from the command before scanning finishes, reuses one progress message and guards against duplicates', async () => {
@@ -48,6 +147,7 @@ it('returns from the command before scanning finishes, reuses one progress messa
       && payload.message_id === 12 && payload.text.includes('Checking wallets (1/2)') && payload.text.includes('Partial result'))).toBe(true);
     expect(call.mock.calls.at(-1)?.[1].text).toContain('Scan finished (2/2)');
   });
+  expect(call.mock.calls.at(-1)?.[1].text).toMatch(/And 1 empty wallet\.$/);
   expect(lookup.mock.calls.map(([address]) => address)).toEqual([one.address, two.address]);
 });
 

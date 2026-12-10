@@ -1,7 +1,8 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Collections } from '../db.js';
 import { canonicalAccountId } from './accounts.js';
+import { claimAmountAt, claimAmounts, claimSummary, sortClaimWallets, type ClaimAmount } from './claim-amounts.js';
 import { lookupClaimFund, type ClaimLookup } from './claim-fund-live.js';
 import { validSolanaAddress } from './solana-address.js';
 import { telegramCall, TelegramError } from './telegram-api.js';
@@ -10,15 +11,20 @@ export const CLAIM_FUND_BUTTON = { text: 'Check all wallets on claim.fund', call
 const MAX_ACTIVE = 6;
 const MAX_RECENT = 30;
 const RESULT_TTL_MS = 15 * 60_000;
-const MAX_RESULT_PAGE = 3_000;
+const MAX_RESULT_PAGE = 2_800;
+const ASSETS_PER_PAGE = 6;
 const COVERAGE = 'Claim Fund checks balances live. Discovery of new sources can lag its index, and some protocol pages or recovery options are only available on claim.fund.';
 type Wallet = { address: string; name: string };
 type Result = { wallet: Wallet; lookup: ClaimLookup };
+const withBalance = (result: Result) => ({ ...result, balance: claimAmounts(result.lookup.positions) });
+const emptyResult = ({ lookup, balance }: ReturnType<typeof withBalance>) =>
+  lookup.status === 'complete' && !lookup.error && !lookup.warnings.length && !lookup.sources.length
+  && balance.found === 0 && !balance.unknown;
 type Job = {
   id: string; chatId: string; accountId: string; controller: AbortController;
   status: 'running' | 'stopped' | 'finished' | 'failed';
   total: number; results: Result[]; current?: Wallet; rateLimited?: boolean;
-  view?: number; expiresAt?: number; messageId?: number; edit?: Promise<void>;
+  view?: number; assetsPage?: number; sortMint?: string; expiresAt?: number; messageId?: number; edit?: Promise<void>;
 };
 type Button = { text: string; callback_data: string };
 
@@ -26,7 +32,7 @@ function line(value: string | null | undefined, length = 120) {
   return value?.replace(/\s+/gu, ' ').trim().slice(0, length) ?? '';
 }
 
-function atomicAmount({ raw, decimals, mint, symbol }: ClaimLookup['positions'][number]['assets'][number]) {
+function atomicAmount({ raw, decimals, mint, symbol }: ClaimAmount) {
   const digits = raw.replace(/^0+(?=\d)/, '').padStart(decimals + 1, '0');
   const whole = (decimals ? digits.slice(0, -decimals) : digits).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   const fraction = decimals ? digits.slice(-decimals).replace(/0+$/, '') : '';
@@ -48,14 +54,18 @@ function time(value: string | undefined) {
   return Number.isFinite(date.getTime()) ? `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC` : undefined;
 }
 
-export function claimResultPages(results: readonly Result[]) {
+export function claimResultPages(results: readonly Result[], sortMint?: string, ranked = results.map(withBalance)) {
   const pages: string[] = [];
   let text = '';
-  for (const { wallet, lookup } of results) {
+  for (const result of sortClaimWallets(ranked, sortMint)) {
+    if (emptyResult(result)) continue;
+    const { wallet, lookup, balance } = result;
     const heading = `${line(wallet.name, 50) || 'Wallet'} · ${wallet.address.slice(0, 6)}…${wallet.address.slice(-6)}`;
     const status = lookup.status === 'failed' ? 'Could not check'
-      : lookup.status === 'partial' ? 'Partial result' : lookup.positions.length ? 'Claims found' : 'Nothing found';
+      : lookup.status === 'partial' ? 'Partial result' : balance.found ? 'Claims found' : 'Claim amount unavailable';
     const entries = [status];
+    const sortedAmount = sortMint ? claimAmountAt(balance, sortMint) : undefined;
+    if (sortedAmount) entries.push(`${lookup.status === 'complete' ? 'Unclaimed' : 'Found so far'}: ${atomicAmount(sortedAmount)}`);
     if (lookup.error) entries.push(line(lookup.error));
     if (lookup.status === 'partial' && !lookup.positions.length) entries.push('No positions returned; some sources were not fully checked.');
     const checkedAt = time(lookup.checkedAt), discoveryAt = time(lookup.discoveryAt);
@@ -86,29 +96,67 @@ export function claimResultPages(results: readonly Result[]) {
   return pages;
 }
 
+// A mint plus the scan ID may exceed Telegram's 64-byte callback limit.
+const assetKey = (mint: string) => createHash('sha256').update(mint).digest('base64url').slice(0, 16);
+
 function scanMessage(job: Job) {
-  const pages = claimResultPages(job.results);
-  const view = Math.max(0, Math.min(job.view ?? pages.length - 1, pages.length - 1));
+  const ranked = job.results.map(withBalance);
+  const summary = claimSummary(ranked.map(result => result.balance));
+  const pickingAsset = job.assetsPage !== undefined && summary.totals.length > 0;
+  const pages = pickingAsset ? [] : claimResultPages(job.results, job.sortMint, ranked);
+  const view = Math.max(0, Math.min(job.view ?? (job.status === 'running' ? pages.length - 1 : 0), pages.length - 1));
+  const empty = ranked.filter(emptyResult).length;
   const label = job.status === 'running' ? 'Checking wallets' : job.status === 'stopped' ? 'Scan stopped'
     : job.status === 'failed' ? 'Scan interrupted' : 'Scan finished';
   const gaps = job.results.filter(result => result.lookup.status !== 'complete').length;
-  const text = [
+  const sortedAsset = summary.totals.find(asset => asset.mint === job.sortMint);
+  const keyboard: Button[][] = [];
+  const lines = [
     `Claim Fund · ${label} (${job.results.length}/${job.total})`,
     ...(job.status === 'running' && job.current ? [
       `${job.rateLimited ? 'Waiting for Claim Fund’s rate limit' : 'Checking'} · ${line(job.current.name, 50)}`,
     ] : []),
     ...(gaps ? [`${gaps} incomplete or failed wallet ${gaps === 1 ? 'check' : 'checks'}.`] : []),
-    'Only saved public Solana addresses are sent. No signing or transactions.',
-    COVERAGE,
-    ...(pages.length ? ['', `Results ${view + 1}/${pages.length}`, pages[view]] : []),
-  ].join('\n');
-  const keyboard: Button[][] = [];
-  const nav: Button[] = [];
-  if (view > 0) nav.push({ text: '← Previous', callback_data: `claims:${job.id}:page:${view - 1}` });
-  if (view + 1 < pages.length) nav.push({ text: 'Next →', callback_data: `claims:${job.id}:page:${view + 1}` });
-  if (nav.length) keyboard.push(nav);
+    ...(job.results.length ? ['', `Total unclaimed found: ${summary.positions} ${summary.positions === 1 ? 'position' : 'positions'} across ${summary.fundedWallets} ${summary.fundedWallets === 1 ? 'wallet' : 'wallets'}${job.status === 'running' ? ' so far' : ''}`] : []),
+  ];
+  if (pickingAsset) {
+    const size = Math.ceil(summary.totals.length / ASSETS_PER_PAGE);
+    const index = Math.min(job.assetsPage!, size - 1);
+    const assets = summary.totals.slice(index * ASSETS_PER_PAGE, (index + 1) * ASSETS_PER_PAGE);
+    lines.push('', `Token totals ${index + 1}/${size} · choose an asset to sort, highest first`);
+    const picker: Button[] = [];
+    for (const asset of assets) {
+      lines.push(atomicAmount(asset));
+      picker.push({ text: `${asset.mint === job.sortMint ? '✓ ' : ''}${line(asset.label, 42)}`,
+        callback_data: `claims:${job.id}:sort:${assetKey(asset.mint)}` });
+    }
+    for (let i = 0; i < picker.length; i += 2) keyboard.push(picker.slice(i, i + 2));
+    const nav: Button[] = [];
+    if (index > 0) nav.push({ text: '← Tokens', callback_data: `claims:${job.id}:assets:${index - 1}` });
+    if (index + 1 < size) nav.push({ text: 'More tokens →', callback_data: `claims:${job.id}:assets:${index + 1}` });
+    if (nav.length) keyboard.push(nav);
+    keyboard.push([
+      { text: '← Results', callback_data: `claims:${job.id}:results` },
+      ...(sortedAsset ? [{ text: 'Scan order', callback_data: `claims:${job.id}:sort:original` }] : []),
+    ]);
+  } else {
+    for (const amount of summary.totals.slice(0, 2)) lines.push(atomicAmount(amount));
+    if (summary.totals.length > 2) lines.push(`+${summary.totals.length - 2} more token totals`);
+    if (sortedAsset) lines.push(`Sorted by ${line(sortedAsset.label, 42)} · highest first`);
+    lines.push('', 'Only saved public Solana addresses are sent. No signing or transactions.', COVERAGE);
+    if (pages.length) lines.push('', `Results ${view + 1}/${pages.length}`, pages[view]);
+    if (empty) {
+      if (!pages.length) lines.push('', job.status === 'running' ? 'No unclaimed balances found so far.' : 'No unclaimed balances found.');
+      lines.push('', `And ${empty} empty ${empty === 1 ? 'wallet' : 'wallets'}.`);
+    }
+    const nav: Button[] = [];
+    if (view > 0) nav.push({ text: '← Previous', callback_data: `claims:${job.id}:page:${view - 1}` });
+    if (view + 1 < pages.length) nav.push({ text: 'Next →', callback_data: `claims:${job.id}:page:${view + 1}` });
+    if (nav.length) keyboard.push(nav);
+    if (summary.totals.length) keyboard.push([{ text: 'Token totals & sort', callback_data: `claims:${job.id}:assets:0` }]);
+  }
   if (job.status === 'running') keyboard.push([{ text: 'Stop scan', callback_data: `claims:${job.id}:stop` }]);
-  return { text, link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: keyboard } };
+  return { text: lines.join('\n'), link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: keyboard } };
 }
 
 export function createTelegramClaimScans({ lookup = lookupClaimFund, call = telegramCall,
@@ -212,8 +260,21 @@ export function createTelegramClaimScans({ lookup = lookupClaimFund, call = tele
     if (operation === 'stop' && job.status === 'running') {
       job.controller.abort();
       job.status = 'stopped';
-    } else if (operation === 'page' && page && /^\d{1,5}$/.test(page)) job.view = Number(page);
-    else return false;
+    } else if (operation === 'page' && page && /^\d{1,5}$/.test(page)) {
+      job.view = Number(page);
+      job.assetsPage = undefined;
+    } else if (operation === 'assets' && page && /^\d{1,5}$/.test(page)) {
+      job.assetsPage = Number(page);
+    } else if (operation === 'results') {
+      job.assetsPage = undefined;
+    } else if (operation === 'sort') {
+      const selected = page === 'original' ? undefined : claimSummary(job.results.map(result => withBalance(result).balance))
+        .totals.find(asset => assetKey(asset.mint) === page);
+      if (!selected && page !== 'original') return false;
+      job.sortMint = selected?.mint;
+      job.assetsPage = undefined;
+      job.view = selected ? 0 : undefined;
+    } else return false;
     void edit(db, job);
     return true;
   }
