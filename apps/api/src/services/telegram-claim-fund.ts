@@ -39,15 +39,6 @@ function atomicAmount({ raw, decimals, mint, symbol }: ClaimAmount) {
   return `${whole}${fraction ? `.${fraction}` : ''} ${line(symbol, 24) || `${mint.slice(0, 5)}…${mint.slice(-5)}`}`;
 }
 
-function sourceLabel(status: string) {
-  switch (status) {
-    case 'paginated': return 'more pages on Claim Fund';
-    case 'unavailable': return 'unavailable';
-    case 'unsupported': return 'unsupported';
-    default: return 'incomplete';
-  }
-}
-
 function time(value: string | undefined) {
   if (!value) return undefined;
   const date = new Date(value);
@@ -58,21 +49,21 @@ export function claimResultPages(results: readonly Result[], sortMint?: string, 
   const pages: string[] = [];
   let text = '';
   for (const result of sortClaimWallets(ranked, sortMint)) {
-    if (emptyResult(result)) continue;
     const { wallet, lookup, balance } = result;
+    // Checks that returned no positions are represented by the empty/coverage
+    // counters. Listing every unchecked source for each wallet buries the claims.
+    if (emptyResult(result) || !lookup.positions.length) continue;
     const heading = `${line(wallet.name, 50) || 'Wallet'} · ${wallet.address.slice(0, 6)}…${wallet.address.slice(-6)}`;
     const status = lookup.status === 'failed' ? 'Could not check'
-      : lookup.status === 'partial' ? 'Partial result' : balance.found ? 'Claims found' : 'Claim amount unavailable';
+      : lookup.status === 'partial' ? 'Partial result · some sources weren’t fully checked'
+        : balance.found ? 'Claims found' : 'Claim amount unavailable';
     const entries = [status];
     const sortedAmount = sortMint ? claimAmountAt(balance, sortMint) : undefined;
     if (sortedAmount) entries.push(`${lookup.status === 'complete' ? 'Unclaimed' : 'Found so far'}: ${atomicAmount(sortedAmount)}`);
     if (lookup.error) entries.push(line(lookup.error));
-    if (lookup.status === 'partial' && !lookup.positions.length) entries.push('No positions returned; some sources were not fully checked.');
     const checkedAt = time(lookup.checkedAt), discoveryAt = time(lookup.discoveryAt);
     if (checkedAt) entries.push(`Balances checked: ${checkedAt}`);
     if (discoveryAt) entries.push(`Discovery index: ${discoveryAt}`);
-    for (const warning of lookup.warnings) if (line(warning)) entries.push(`Warning: ${line(warning, 240)}`);
-    for (const [source, state] of lookup.sources) entries.push(`${line(source, 50)}: ${sourceLabel(state)}`);
     for (const position of lookup.positions) {
       entries.push(`• ${line(position.protocol, 50)} · ${line(position.name || position.description || 'Claim opportunity')}`);
       for (const token of position.assets) entries.push(`  ${atomicAmount(token)}`);
@@ -116,8 +107,9 @@ function scanMessage(job: Job) {
     ...(job.status === 'running' && job.current ? [
       `${job.rateLimited ? 'Waiting for Claim Fund’s rate limit' : 'Checking'} · ${line(job.current.name, 50)}`,
     ] : []),
-    ...(gaps ? [`${gaps} incomplete or failed wallet ${gaps === 1 ? 'check' : 'checks'}.`] : []),
-    ...(job.results.length ? ['', `Total unclaimed found: ${summary.positions} ${summary.positions === 1 ? 'position' : 'positions'} across ${summary.fundedWallets} ${summary.fundedWallets === 1 ? 'wallet' : 'wallets'}${job.status === 'running' ? ' so far' : ''}`] : []),
+    ...(gaps ? [`Claim Fund couldn’t fully check ${gaps} ${gaps === 1 ? 'wallet' : 'wallets'}. `
+      + 'These checks aren’t counted as empty.'] : []),
+    ...(job.results.length && (summary.positions || !gaps) ? ['', `Total unclaimed found: ${summary.positions} ${summary.positions === 1 ? 'position' : 'positions'} across ${summary.fundedWallets} ${summary.fundedWallets === 1 ? 'wallet' : 'wallets'}${job.status === 'running' || gaps ? ' so far' : ''}`] : []),
   ];
   if (pickingAsset) {
     const size = Math.ceil(summary.totals.length / ASSETS_PER_PAGE);
@@ -144,11 +136,13 @@ function scanMessage(job: Job) {
     if (summary.totals.length > 2) lines.push(`+${summary.totals.length - 2} more token totals`);
     if (sortedAsset) lines.push(`Sorted by ${line(sortedAsset.label, 42)} · highest first`);
     lines.push('', 'Only saved public Solana addresses are sent. No signing or transactions.', COVERAGE);
-    if (pages.length) lines.push('', `Results ${view + 1}/${pages.length}`, pages[view]);
-    if (empty) {
-      if (!pages.length) lines.push('', job.status === 'running' ? 'No unclaimed balances found so far.' : 'No unclaimed balances found.');
-      lines.push('', `And ${empty} empty ${empty === 1 ? 'wallet' : 'wallets'}.`);
+    if (pages.length) {
+      lines.push('', `Results ${view + 1}/${pages.length}`, pages[view]);
+    } else if (job.results.length) {
+      lines.push('', gaps ? 'No unclaimed balances were returned by the available sources.'
+        : job.status === 'running' ? 'No unclaimed balances found so far.' : 'No unclaimed balances found.');
     }
+    if (empty) lines.push('', `And ${empty} empty ${empty === 1 ? 'wallet' : 'wallets'}.`);
     const nav: Button[] = [];
     if (view > 0) nav.push({ text: '← Previous', callback_data: `claims:${job.id}:page:${view - 1}` });
     if (view + 1 < pages.length) nav.push({ text: 'Next →', callback_data: `claims:${job.id}:page:${view + 1}` });
