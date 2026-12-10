@@ -1,8 +1,10 @@
 import { getBase58Encoder } from '@solana/codecs-strings';
 
+import { CLAIM_SOL_MINT } from './claimAmounts';
 import type { Wallet } from '../types';
 
 const ENDPOINT = 'https://api.claim.fund/api/v1/opportunities';
+const CANDY_MACHINE_ENDPOINT = 'https://api.claim.fund/api/rent-recovery?scope=candy-machines';
 // The live endpoint shares the portfolio bucket (12 requests/minute per IP).
 export const CLAIM_FUND_REQUEST_GAP_MS = 5_200;
 const MAX_RATE_RETRIES = 2;
@@ -12,7 +14,9 @@ const PUBLIC_ADDRESS = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
 export type ScanWallet = Pick<Wallet, 'address' | 'name'>;
 type Asset = { mint: string; symbol: string; decimals: number; raw: string };
-export type ClaimPosition = { key: string; protocol: string; title: string; assets: Asset[]; rewardAssets: Asset[] };
+export type ClaimPosition = {
+  key: string; protocol: string; title: string; assets: Asset[]; rewardAssets: Asset[]; kind?: 'candy-machine';
+};
 type SourceStatus = 'unavailable' | 'incomplete' | 'unsupported' | 'paginated';
 type Page = {
   positions: ClaimPosition[];
@@ -34,6 +38,7 @@ export type ClaimWalletResult = {
   error?: string;
 };
 export type ClaimScanProgress = { current: ScanWallet; index: number; phase: 'checking' | 'waiting' | 'rate-limited'; resumeAt?: number };
+export type ClaimScanPause = { nextIndex: number; resumeAt: number };
 
 export function claimFundWallets(wallets: readonly Wallet[]): ScanWallet[] {
   const unique = new Map<string, ScanWallet>();
@@ -101,6 +106,33 @@ function readPage(value: unknown, wallet: string): Page {
   return { positions, sources, warnings, partial: body.partial, nextCursor, checkedAt: date(body.checkedAt), discoveryAt: date(body.discoveryAt) };
 }
 
+function readCandyMachines(value: unknown, wallet: string) {
+  const body = object(value);
+  if (body.wallet !== wallet || typeof body.incomplete !== 'boolean' || !Array.isArray(body.positions)) {
+    throw new Error('Claim Fund returned an invalid Candy Machine response.');
+  }
+  const encoder = getBase58Encoder();
+  const positions = new Map<string, ClaimPosition>();
+  for (const entry of body.positions) {
+    const { kind, version, address, raw } = object(entry);
+    if (kind !== 'candyMachine' || (version !== 'v1' && version !== 'v2') || typeof address !== 'string'
+      || !PUBLIC_ADDRESS.test(address) || encoder.encode(address).length !== 32 || address === wallet
+      || typeof raw !== 'string' || !/^\d{1,20}$/.test(raw)) {
+      throw new Error('Claim Fund returned an invalid Candy Machine account.');
+    }
+    if (BigInt(raw) === 0n) continue;
+    const key = `candy-machine:${address}`;
+    const existing = positions.get(key);
+    if (existing && (existing.assets[0].raw !== raw || !existing.title.startsWith(`Candy Machine ${version} ·`))) {
+      throw new Error('Claim Fund returned conflicting Candy Machine data.');
+    }
+    positions.set(key, { key, kind: 'candy-machine', protocol: 'Metaplex',
+      title: `Candy Machine ${version} · ${address.slice(0, 6)}…${address.slice(-6)}`,
+      assets: [{ mint: CLAIM_SOL_MINT, symbol: 'SOL', decimals: 9, raw }], rewardAssets: [] });
+  }
+  return { incomplete: body.incomplete, positions };
+}
+
 export function formatClaimFundAsset(asset: Asset) {
   const digits = (asset.raw.replace(/^0+(?=\d)/, '')).padStart(asset.decimals + 1, '0');
   const major = asset.decimals ? digits.slice(0, -asset.decimals) : digits;
@@ -155,13 +187,14 @@ async function requestPage(url: string, fetcher: typeof fetch, signal: AbortSign
 
 type ScanCallbacks = { onProgress: (progress: ClaimScanProgress) => void; onWallet: (result: ClaimWalletResult) => void };
 type ScanOptions = { fetcher?: typeof fetch; now?: () => number; wait?: typeof sleep };
+class ScanRateLimited extends Error {}
 
 export function createClaimFundScanner({ fetcher = (...args) => fetch(...args), now = Date.now, wait = sleep }: ScanOptions = {}) {
   let active = false;
   let nextRequestAt = 0;
   let rateLimitUntil = 0;
 
-  return async (wallets: readonly ScanWallet[], signal: AbortSignal, callbacks: ScanCallbacks) => {
+  return async (wallets: readonly ScanWallet[], signal: AbortSignal, callbacks: ScanCallbacks): Promise<ClaimScanPause | void> => {
     if (active || signal.aborted) return;
     active = true;
     try {
@@ -173,40 +206,46 @@ export function createClaimFundScanner({ fetcher = (...args) => fetch(...args), 
         const seen = new Set<string>();
         let checkedAt: string | undefined, discoveryAt: string | undefined, cursor: string | undefined;
         let pages = 0, unaccountedPartial = false;
+        const errors: string[] = [];
         const publish = (status: ClaimWalletResult['status'], error?: string) => {
           if (!signal.aborted) callbacks.onWallet({
             wallet, status, positions: [...positions.values()], warnings: [...warnings],
             sources: [...sources].map(([name, value]) => ({ name, status: value })), checkedAt, discoveryAt, error,
           });
         };
+        const pause = (): ClaimScanPause => {
+          if (pages) publish('partial', 'Paused before all sources were checked.');
+          return { nextIndex: index, resumeAt: rateLimitUntil };
+        };
+        const read = async (url: string): Promise<unknown> => {
+          for (let attempt = 0; ; attempt++) {
+            const resumeAt = Math.max(nextRequestAt, rateLimitUntil);
+            const delay = resumeAt - now();
+            if (delay > MAX_RETRY_WAIT_MS) throw new ScanRateLimited();
+            if (delay > 0) {
+              callbacks.onProgress({ current: wallet, index, phase: rateLimitUntil > now() ? 'rate-limited' : 'waiting', resumeAt });
+              await wait(delay, signal);
+            }
+            if (signal.aborted) throw new Error('Scan cancelled.');
+            callbacks.onProgress({ current: wallet, index, phase: 'checking' });
+            let response;
+            try {
+              response = await requestPage(url, fetcher, signal, now);
+            } finally {
+              nextRequestAt = now() + CLAIM_FUND_REQUEST_GAP_MS;
+            }
+            if (signal.aborted) throw new Error('Scan cancelled.');
+            if (response.retryMs === undefined) return response.body;
+            rateLimitUntil = Math.min(8.64e15, now() + Math.max(response.retryMs, CLAIM_FUND_REQUEST_GAP_MS * 2 ** attempt));
+            if (attempt === MAX_RATE_RETRIES || rateLimitUntil - now() > MAX_RETRY_WAIT_MS) throw new ScanRateLimited();
+          }
+        };
+        const walletQuery = `wallet=${encodeURIComponent(wallet.address)}`;
         try {
           do {
-            const query = `wallet=${encodeURIComponent(wallet.address)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-            let page: Page | undefined;
-            for (let attempt = 0; !page; attempt += 1) {
-              const resumeAt = Math.max(nextRequestAt, rateLimitUntil);
-              const delay = resumeAt - now();
-              if (delay > MAX_RETRY_WAIT_MS) throw new Error('Claim Fund is rate limiting requests. Try again later.');
-              if (delay > 0) {
-                callbacks.onProgress({ current: wallet, index, phase: rateLimitUntil > now() ? 'rate-limited' : 'waiting', resumeAt });
-                await wait(delay, signal);
-              }
-              if (signal.aborted) return;
-              callbacks.onProgress({ current: wallet, index, phase: 'checking' });
-              let response;
-              try {
-                response = await requestPage(`${ENDPOINT}?${query}`, fetcher, signal, now);
-              } finally {
-                nextRequestAt = now() + CLAIM_FUND_REQUEST_GAP_MS;
-              }
-              if (signal.aborted) return;
-              if ('retryMs' in response && response.retryMs !== undefined) {
-                rateLimitUntil = now() + Math.max(response.retryMs, CLAIM_FUND_REQUEST_GAP_MS * 2 ** attempt);
-                if (attempt === MAX_RATE_RETRIES) throw new Error('Claim Fund is rate limiting requests. Try again later.');
-              } else {
-                page = readPage(response.body, wallet.address);
-              }
-            }
+            const query = `${walletQuery}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+            const page = readPage(await read(`${ENDPOINT}?${query}`), wallet.address);
+            if (signal.aborted) return;
             pages += 1;
             for (const position of page.positions) positions.set(position.key, position);
             for (const warning of page.warnings) warnings.add(warning);
@@ -223,10 +262,26 @@ export function createClaimFundScanner({ fetcher = (...args) => fetch(...args), 
               publish('checking');
             }
           } while (cursor && !signal.aborted);
-          publish(warnings.size || sources.size || unaccountedPartial ? 'partial' : 'complete');
         } catch (reason) {
-          publish(pages ? 'partial' : 'failed', reason instanceof Error ? reason.message : 'Claim Fund could not check this wallet.');
+          if (signal.aborted) return;
+          if (reason instanceof ScanRateLimited) return pause();
+          sources.set('Claim opportunities', 'unavailable');
+          errors.push(reason instanceof Error ? reason.message : 'Claim Fund could not check this wallet.');
         }
+        if (signal.aborted) return;
+        try {
+          const recovery = readCandyMachines(await read(`${CANDY_MACHINE_ENDPOINT}&${walletQuery}`), wallet.address);
+          if (signal.aborted) return;
+          pages++;
+          for (const [key, position] of recovery.positions) positions.set(key, position);
+          if (recovery.incomplete) sources.set('Candy Machines', 'incomplete');
+        } catch (reason) {
+          if (signal.aborted) return;
+          if (reason instanceof ScanRateLimited) return pause();
+          sources.set('Candy Machines', 'unavailable');
+        }
+        publish(!pages ? 'failed' : warnings.size || sources.size || unaccountedPartial ? 'partial' : 'complete',
+          errors.length ? errors.join(' ') : undefined);
       }
     } finally {
       active = false;

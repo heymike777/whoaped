@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Collections } from '../db.js';
 import { canonicalAccountId } from './accounts.js';
-import { claimAmountAt, claimAmounts, claimSummary, sortClaimWallets, type ClaimAmount } from './claim-amounts.js';
+import { candyMachineAmount, claimAmountAt, claimAmounts, claimSummary, sortClaimWallets, type ClaimAmount } from './claim-amounts.js';
 import { lookupClaimFund, type ClaimLookup } from './claim-fund-live.js';
 import { validSolanaAddress } from './solana-address.js';
 import { telegramCall, TelegramError } from './telegram-api.js';
@@ -22,8 +22,9 @@ const emptyResult = ({ lookup, balance }: ReturnType<typeof withBalance>) =>
   && balance.found === 0 && !balance.unknown;
 type Job = {
   id: string; chatId: string; accountId: string; controller: AbortController;
-  status: 'running' | 'stopped' | 'finished' | 'failed';
+  status: 'running' | 'stopped' | 'finished' | 'failed' | 'paused';
   total: number; results: Result[]; current?: Wallet; rateLimited?: boolean;
+  pause?: { resumeAt: number; remaining: number };
   view?: number; assetsPage?: number; sortMint?: string; expiresAt?: number; messageId?: number; edit?: Promise<void>;
 };
 type Button = { text: string; callback_data: string };
@@ -60,6 +61,9 @@ export function claimResultPages(results: readonly Result[], sortMint?: string, 
     const entries = [status];
     const sortedAmount = sortMint ? claimAmountAt(balance, sortMint) : undefined;
     if (sortedAmount) entries.push(`${lookup.status === 'complete' ? 'Unclaimed' : 'Found so far'}: ${atomicAmount(sortedAmount)}`);
+    if (balance.candyMachineLamports > 0n) {
+      entries.push(`Candy Machines · SOL to recover: ${atomicAmount(candyMachineAmount(balance.candyMachineLamports))}`);
+    }
     if (lookup.error) entries.push(line(lookup.error));
     const checkedAt = time(lookup.checkedAt), discoveryAt = time(lookup.discoveryAt);
     if (checkedAt) entries.push(`Balances checked: ${checkedAt}`);
@@ -97,19 +101,22 @@ function scanMessage(job: Job) {
   const pages = pickingAsset ? [] : claimResultPages(job.results, job.sortMint, ranked);
   const view = Math.max(0, Math.min(job.view ?? (job.status === 'running' ? pages.length - 1 : 0), pages.length - 1));
   const empty = ranked.filter(emptyResult).length;
-  const label = job.status === 'running' ? 'Checking wallets' : job.status === 'stopped' ? 'Scan stopped'
+  const label = job.status === 'paused' ? 'Scan paused' : job.status === 'running' ? 'Checking wallets' : job.status === 'stopped' ? 'Scan stopped'
     : job.status === 'failed' ? 'Scan interrupted' : 'Scan finished';
   const gaps = job.results.filter(result => result.lookup.status !== 'complete').length;
   const sortedAsset = summary.totals.find(asset => asset.mint === job.sortMint);
   const keyboard: Button[][] = [];
   const lines = [
-    `Claim Fund · ${label} (${job.results.length}/${job.total})`,
+    `Claim Fund · ${label} (${job.pause ? job.total - job.pause.remaining : job.results.length}/${job.total})`,
     ...(job.status === 'running' && job.current ? [
       `${job.rateLimited ? 'Waiting for Claim Fund’s rate limit' : 'Checking'} · ${line(job.current.name, 50)}`,
     ] : []),
+    ...(job.pause ? [`Claim Fund paused new checks. ${job.pause.remaining} ${job.pause.remaining === 1 ? 'wallet is' : 'wallets are'} still waiting.`,
+      `Try /claims again after ${time(new Date(job.pause.resumeAt).toISOString())}.`] : []),
     ...(gaps ? [`Claim Fund couldn’t fully check ${gaps} ${gaps === 1 ? 'wallet' : 'wallets'}. `
       + 'These checks aren’t counted as empty.'] : []),
-    ...(job.results.length && (summary.positions || !gaps) ? ['', `Total unclaimed found: ${summary.positions} ${summary.positions === 1 ? 'position' : 'positions'} across ${summary.fundedWallets} ${summary.fundedWallets === 1 ? 'wallet' : 'wallets'}${job.status === 'running' || gaps ? ' so far' : ''}`] : []),
+    ...(job.results.length && (summary.positions || !gaps) ? ['', `Total unclaimed found: ${summary.positions} ${summary.positions === 1 ? 'position' : 'positions'} across ${summary.fundedWallets} ${summary.fundedWallets === 1 ? 'wallet' : 'wallets'}${job.status === 'running' || gaps || job.pause ? ' so far' : ''}`] : []),
+    ...(summary.candyMachineLamports > 0n ? [`Includes ${atomicAmount(candyMachineAmount(summary.candyMachineLamports))} recoverable from Candy Machines before fees.`] : []),
   ];
   if (pickingAsset) {
     const size = Math.ceil(summary.totals.length / ASSETS_PER_PAGE);
@@ -184,7 +191,7 @@ export function createTelegramClaimScans({ lookup = lookupClaimFund, call = tele
   }
   async function run(db: Collections, job: Job, wallets: Wallet[]) {
     try {
-      for (const wallet of wallets) {
+      for (const [index, wallet] of wallets.entries()) {
         if (job.controller.signal.aborted) break;
         job.current = wallet;
         const result = await lookup(wallet.address, {
@@ -198,12 +205,17 @@ export function createTelegramClaimScans({ lookup = lookupClaimFund, call = tele
           onRateLimit: () => { if (!job.rateLimited) { job.rateLimited = true; void edit(db, job); } },
         });
         if (job.controller.signal.aborted) break;
+        if (result.resumeAt !== undefined) {
+          job.pause = { resumeAt: result.resumeAt, remaining: wallets.length - index };
+          if (result.status === 'partial') job.results.push({ wallet, lookup: result });
+          break;
+        }
         job.rateLimited = false;
         job.results.push({ wallet, lookup: result });
         job.current = wallets[job.results.length];
         if (job.current) await edit(db, job);
       }
-      job.status = job.controller.signal.aborted ? 'stopped' : 'finished';
+      job.status = job.controller.signal.aborted ? 'stopped' : job.pause ? 'paused' : 'finished';
     } catch {
       job.status = 'failed';
     } finally {

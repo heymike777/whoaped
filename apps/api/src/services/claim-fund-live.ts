@@ -1,8 +1,10 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
+import { CLAIM_SOL_MINT } from './claim-amounts.js';
 import { validSolanaAddress } from './solana-address.js';
 
 const ENDPOINT = 'https://api.claim.fund/api/v1/opportunities';
+const CANDY_MACHINE_ENDPOINT = 'https://api.claim.fund/api/rent-recovery?scope=candy-machines';
 // Claim Fund's shared portfolio limit is 12 requests/minute per IP.
 const GAP_MS = 5_200;
 const MAX_WAIT_MS = 60_000;
@@ -20,8 +22,17 @@ const page = z.object({
     assets: z.array(asset), rewardAssets: z.array(asset),
   })) })),
 });
+const candyMachines = z.object({
+  wallet: z.string(), incomplete: z.boolean(),
+  positions: z.array(z.object({
+    kind: z.literal('candyMachine'), version: z.enum(['v1', 'v2']),
+    address: z.string().refine(validSolanaAddress), raw: z.string().regex(/^\d{1,20}$/),
+  })),
+});
 
-export type ClaimPosition = Omit<z.infer<typeof page>['groups'][number]['positions'][number], 'id'> & { protocol: string };
+export type ClaimPosition = Omit<z.infer<typeof page>['groups'][number]['positions'][number], 'id'> & {
+  protocol: string; kind?: 'candy-machine';
+};
 export type ClaimLookup = {
   status: 'complete' | 'partial' | 'failed';
   positions: ClaimPosition[];
@@ -30,6 +41,7 @@ export type ClaimLookup = {
   checkedAt?: string;
   discoveryAt?: string;
   error?: string;
+  resumeAt?: number;
 };
 
 function retryAfterMs(value: string | null, now: number) {
@@ -40,6 +52,10 @@ function retryAfterMs(value: string | null, now: number) {
 }
 
 class ClaimLookupError extends Error {}
+class ClaimLookupAccessError extends ClaimLookupError {}
+class ClaimRateLimited extends Error {
+  constructor(readonly resumeAt: number) { super('Claim Fund paused new checks.'); }
+}
 
 type LookupOptions = { signal: AbortSignal; stillSaved: () => Promise<boolean>; onRateLimit?: () => void };
 type Dependencies = { fetcher?: typeof fetch; now?: () => number; wait?: (ms: number, signal: AbortSignal) => Promise<unknown> };
@@ -51,29 +67,26 @@ export function createClaimFundLookup({
   let nextRequestAt = 0;
   let limitedUntil = 0;
 
-  function fetchPage(wallet: string, cursor: string | undefined, attempt: number, options: LookupOptions) {
+  function fetchPage(url: string, attempt: number, options: LookupOptions) {
     const task = tail.then(async () => {
       const { signal, stillSaved } = options;
       signal.throwIfAborted();
       const delay = Math.max(nextRequestAt, limitedUntil) - now();
-      if (delay > MAX_WAIT_MS) throw new ClaimLookupError('Claim Fund is rate limiting requests. Try again later.');
+      if (delay > MAX_WAIT_MS) throw new ClaimRateLimited(limitedUntil);
       if (delay > 0) {
         if (limitedUntil > now()) options.onRateLimit?.();
         await wait(delay, signal);
       }
       signal.throwIfAborted();
       // Re-check ownership after queued waits, just before sending this address.
-      if (!await stillSaved()) throw new ClaimLookupError('This address is no longer saved in your account.');
+      if (!await stillSaved()) throw new ClaimLookupAccessError('This address is no longer saved in your account.');
       signal.throwIfAborted();
-      const url = new URL(ENDPOINT);
-      url.searchParams.set('wallet', wallet);
-      if (cursor) url.searchParams.set('cursor', cursor);
       try {
         const response = await fetcher(url, { method: 'GET', redirect: 'error',
           headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
           signal: AbortSignal.any([signal, AbortSignal.timeout(70_000)]) });
         if (response.status === 429) {
-          limitedUntil = Math.max(limitedUntil, now() + Math.max(retryAfterMs(response.headers.get('Retry-After'), now()), GAP_MS * 2 ** attempt));
+          limitedUntil = Math.min(8.64e15, now() + Math.max(retryAfterMs(response.headers.get('Retry-After'), now()), GAP_MS * 2 ** attempt));
           await response.body?.cancel().catch(() => undefined);
           return null;
         }
@@ -81,9 +94,7 @@ export function createClaimFundLookup({
           await response.body?.cancel().catch(() => undefined);
           throw new ClaimLookupError(`Claim Fund could not check this wallet (HTTP ${response.status}).`);
         }
-        const parsed = page.safeParse(await response.json());
-        if (!parsed.success || parsed.data.wallet !== wallet) throw new ClaimLookupError('Claim Fund returned an invalid response.');
-        return parsed.data;
+        return { body: await response.json() as unknown };
       } finally {
         nextRequestAt = now() + GAP_MS;
       }
@@ -97,16 +108,26 @@ export function createClaimFundLookup({
     const seen = new Set<string>();
     let cursor: string | undefined, checkedAt: string | undefined, discoveryAt: string | undefined;
     let pages = 0, unaccountedPartial = false;
+    let error: string | undefined;
     const current = () => ({ positions: [...distinct.values()], warnings: [...warnings], sources: [...sources], checkedAt, discoveryAt });
+    const paused = (reason: ClaimRateLimited): ClaimLookup => ({
+      ...current(), status: pages ? 'partial' : 'failed', error: reason.message, resumeAt: reason.resumeAt,
+    });
+    const read = async (url: string): Promise<unknown> => {
+      for (let attempt = 0; ; attempt++) {
+        const response = await fetchPage(url, attempt, options);
+        if (response) return response.body;
+        if (attempt === MAX_RETRIES || limitedUntil - now() > MAX_WAIT_MS) throw new ClaimRateLimited(limitedUntil);
+      }
+    };
+    if (!validSolanaAddress(wallet)) return { ...current(), status: 'failed', error: 'Invalid saved Solana address.' };
+    const walletQuery = `wallet=${encodeURIComponent(wallet)}`;
     try {
-      if (!validSolanaAddress(wallet)) throw new ClaimLookupError('Invalid saved Solana address.');
       do {
-        let response: z.infer<typeof page> | null = null;
-        for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-          response = await fetchPage(wallet, cursor, attempt, options);
-          if (response) break;
-        }
-        if (!response) throw new ClaimLookupError('Claim Fund is rate limiting requests. Try again later.');
+        const query = `${walletQuery}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+        const parsed = page.safeParse(await read(`${ENDPOINT}?${query}`));
+        if (!parsed.success || parsed.data.wallet !== wallet) throw new ClaimLookupError('Claim Fund returned an invalid response.');
+        const response = parsed.data;
         pages++;
         cursor = response.nextCursor ?? undefined;
         if (response.partial && !cursor && !response.warnings.length && !Object.keys(response.sources).length) unaccountedPartial = true;
@@ -124,13 +145,39 @@ export function createClaimFundLookup({
           seen.add(cursor);
         }
       } while (cursor);
-      return { ...current(), status: warnings.size || sources.size || unaccountedPartial ? 'partial' : 'complete' };
     } catch (reason) {
-      const error = reason instanceof ClaimLookupError ? reason.message
+      if (reason instanceof ClaimRateLimited) return paused(reason);
+      if (reason instanceof ClaimLookupAccessError) return { ...current(), status: pages ? 'partial' : 'failed', error: reason.message };
+      sources.set('Claim opportunities', 'unavailable');
+      error = reason instanceof ClaimLookupError ? reason.message
         : reason instanceof Error && reason.name === 'TimeoutError' ? 'Claim Fund took too long to respond.'
           : 'Claim Fund could not complete this check.';
-      return { ...current(), status: pages ? 'partial' : 'failed', error };
     }
+    if (!options.signal.aborted) {
+      try {
+        const parsed = candyMachines.safeParse(await read(`${CANDY_MACHINE_ENDPOINT}&${walletQuery}`));
+        if (!parsed.success || parsed.data.wallet !== wallet) throw new ClaimLookupError('Invalid Candy Machine response.');
+        const recovery = new Map<string, ClaimPosition>();
+        for (const { version, address, raw } of parsed.data.positions) {
+          if (address === wallet) throw new ClaimLookupError('Invalid Candy Machine account.');
+          if (BigInt(raw) === 0n) continue;
+          const key = `candy-machine:${address}`;
+          const name = `Candy Machine ${version} · ${address.slice(0, 6)}…${address.slice(-6)}`;
+          const existing = recovery.get(key);
+          if (existing && (existing.name !== name || existing.assets[0].raw !== raw)) throw new ClaimLookupError('Conflicting Candy Machine data.');
+          recovery.set(key, { kind: 'candy-machine', protocol: 'Metaplex', name,
+            assets: [{ mint: CLAIM_SOL_MINT, symbol: 'SOL', decimals: 9, raw }], rewardAssets: [] });
+        }
+        pages++;
+        for (const [key, position] of recovery) distinct.set(key, position);
+        if (parsed.data.incomplete) sources.set('Candy Machines', 'incomplete');
+      } catch (reason) {
+        if (reason instanceof ClaimRateLimited) return paused(reason);
+        sources.set('Candy Machines', 'unavailable');
+      }
+    }
+    return { ...current(), status: !pages ? 'failed' : warnings.size || sources.size || unaccountedPartial ? 'partial' : 'complete',
+      ...(error ? { error } : {}) };
   };
 }
 

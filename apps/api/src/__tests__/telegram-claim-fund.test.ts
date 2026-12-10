@@ -9,6 +9,29 @@ const two = { address: '7V4Qz8VvTtKrpWLDPKyPYxMcBoQvfHBkHjx1hq4hGQPe', name: 'Wa
 const partial: ClaimLookup = { status: 'partial', positions: [], warnings: ['Source was slow'], sources: [['orca', 'paginated']] };
 const complete: ClaimLookup = { status: 'complete', positions: [], warnings: [], sources: [] };
 
+it('includes Candy Machine SOL exactly once, shows its subtotal and pauses the remainder on a shared limit', async () => {
+  const db = { wallets: { find: () => ({ toArray: async () => [one, two] }) },
+    telegramChats: { findOne: async () => ({ userId: 'owner' }) } } as unknown as Collections;
+  const call = vi.fn().mockResolvedValue({ message_id: 12 });
+  const sol = { mint: 'So11111111111111111111111111111111111111112', symbol: 'SOL', decimals: 9 };
+  const lookup = vi.fn<typeof lookupClaimFund>()
+    .mockResolvedValueOnce({ ...complete, positions: [
+      { protocol: 'Pump.fun', assets: [{ ...sol, raw: '1000000000' }], rewardAssets: [] },
+      { protocol: 'Metaplex', kind: 'candy-machine', name: 'Candy Machine v1', assets: [{ ...sol, raw: '500000000' }], rewardAssets: [] },
+    ] })
+    .mockResolvedValueOnce({ ...complete, status: 'failed', resumeAt: Date.parse('2026-12-11T00:00:00Z') });
+  const app = createTelegramClaimScans({ call: call as typeof telegramCall, lookup, resolveAccount: async id => id });
+  await app.start(db, '1', 'owner', vi.fn());
+  await vi.waitFor(() => expect(call.mock.calls.at(-1)?.[1].text).toContain('Scan paused (1/2)'));
+  const payload = call.mock.calls.at(-1)?.[1];
+  expect(payload.text).toContain('1 wallet is still waiting');
+  expect(payload.text).toContain('Total unclaimed found: 2 positions across 1 wallet');
+  expect(payload.text).toContain('Includes 0.5 SOL recoverable from Candy Machines before fees.');
+  expect(payload.text).toContain('Candy Machines · SOL to recover: 0.5 SOL');
+  expect(payload.text).toContain('\n1.5 SOL\n');
+  expect(payload.text).not.toContain('empty wallet');
+});
+
 it('keeps pages below Telegram limits without repeating source errors or showing unchecked wallets as empty', () => {
   const zero = { mint: 'SOL', symbol: 'SOL', decimals: 9, raw: '0' };
   const found = { ...partial, positions: [

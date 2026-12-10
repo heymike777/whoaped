@@ -2,7 +2,7 @@
 // the worker are built independently. Amounts are comparable only by mint.
 export const CLAIM_SOL_MINT = 'So11111111111111111111111111111111111111112';
 export type ClaimAmount = { mint: string; symbol?: string; decimals: number; raw: string };
-type Position = { assets: readonly ClaimAmount[]; rewardAssets: readonly ClaimAmount[] };
+type Position = { assets: readonly ClaimAmount[]; rewardAssets: readonly ClaimAmount[]; kind?: 'candy-machine' };
 type Balance = Omit<ClaimAmount, 'raw'> & { raw: bigint };
 
 function units(balance: Balance, decimals: number) {
@@ -24,7 +24,8 @@ export function claimAmounts(positions: readonly Position[]) {
   const amounts = new Map<string, Balance>();
   let found = 0;
   let unknown = false;
-  for (const { assets, rewardAssets } of positions) {
+  let candyMachineLamports = 0n;
+  for (const { assets, rewardAssets, kind } of positions) {
     const payouts = [...assets, ...rewardAssets];
     if (!payouts.length) unknown = true;
     let positive = false;
@@ -32,20 +33,27 @@ export function claimAmounts(positions: readonly Position[]) {
       const raw = BigInt(asset.raw);
       if (raw <= 0n) continue;
       positive = true;
+      if (kind === 'candy-machine' && asset.mint === CLAIM_SOL_MINT && asset.decimals === 9) candyMachineLamports += raw;
       add(amounts, { ...asset, raw });
     }
     if (positive) found++;
   }
-  return { amounts, found, unknown };
+  return { amounts, found, unknown, candyMachineLamports };
+}
+
+export function candyMachineAmount(lamports: bigint) {
+  return { mint: CLAIM_SOL_MINT, symbol: 'SOL', decimals: 9, raw: lamports.toString() };
 }
 
 export function claimSummary(wallets: readonly ReturnType<typeof claimAmounts>[]) {
   const amounts = new Map<string, Balance>();
   let positions = 0;
   let fundedWallets = 0;
+  let candyMachineLamports = 0n;
   for (const wallet of wallets) {
     if (wallet.found) fundedWallets++;
     positions += wallet.found;
+    candyMachineLamports += wallet.candyMachineLamports;
     for (const amount of wallet.amounts.values()) add(amounts, amount);
   }
   const totals = [...amounts.values()].sort((a, b) => a.mint === CLAIM_SOL_MINT ? -1 : b.mint === CLAIM_SOL_MINT ? 1
@@ -55,7 +63,7 @@ export function claimSummary(wallets: readonly ReturnType<typeof claimAmounts>[]
     const symbol = asset.symbol?.trim();
     if (symbol) symbolCounts.set(symbol.toUpperCase(), (symbolCounts.get(symbol.toUpperCase()) ?? 0) + 1);
   }
-  return { positions, fundedWallets, totals: totals.map(asset => {
+  return { positions, fundedWallets, candyMachineLamports, totals: totals.map(asset => {
     const short = shortMint(asset.mint);
     const symbol = asset.symbol?.trim();
     return { ...asset, raw: asset.raw.toString(), label: !symbol ? short
