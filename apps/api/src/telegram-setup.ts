@@ -17,6 +17,7 @@ await telegramCall('setMyCommands', { commands: [
   { command: 'add', description: 'Add one or many wallets' },
   { command: 'remove', description: 'Remove one or many wallets' },
   { command: 'wallets', description: 'List and manage tracked wallets' },
+  { command: 'claims', description: 'Check saved Solana wallets on Claim Fund' },
   { command: 'portfolio', description: 'Balances and USD values for tracked wallets' },
   { command: 'settings', description: 'Transaction tracking preferences' },
   { command: 'cancel', description: 'Cancel wallet input' },

@@ -22,6 +22,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 
 import { PayboxImport } from '../components/PayboxImport';
+import { ClaimFundWalletScan } from '../components/ClaimFundWalletScan';
 import { ShimmerBlock, ShimmerGroup } from '../components/Shimmer';
 import { addWallet, deleteWallet, getWallets } from '../api/client';
 import { isWalletAlreadyTracked, transactionCount24hLabel } from '../lib/wallets';
@@ -149,6 +150,7 @@ export function WalletsScreen() {
         )}
 
         {walletError && <Text accessibilityRole="alert" style={styles.error}>{walletError}</Text>}
+        {!loading && <ClaimFundWalletScan wallets={wallets} />}
         {loading && <WalletsLoadingState />}
         {!loading && wallets.length === 0 && (
           <WalletEmptyState onAdd={() => setShowAdd(true)} />

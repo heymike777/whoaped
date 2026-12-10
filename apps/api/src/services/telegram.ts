@@ -18,6 +18,8 @@ import { formatTelegramActivityGroup } from './telegram-activity-format.js';
 import type { BalancePrices } from './transaction-balances.js';
 import { interactionLabel, recordTelegramEvent } from './telegram-analytics.js';
 import { formatPortfolio, getPortfolioSnapshot } from './telegram-portfolio.js';
+import { CLAIM_FUND_BUTTON, telegramClaimScans } from './telegram-claim-fund.js';
+import { validSolanaAddress } from './solana-address.js';
 import { claimDiscoveryReportChat, formatDiscoveryReport, getDiscoveryCatalog, isDiscoveryReportAdmin } from './kolscan-discovery.js';
 
 const starsPaymentSchema = z.object({ currency: z.string(), total_amount: z.number().int().positive(), invoice_payload: z.string().max(128), telegram_payment_charge_id: z.string().min(1).max(256) });
@@ -99,15 +101,7 @@ function nftPhotoUrl(entries: TelegramWalletActivity[]) {
   return undefined;
 }
 
-export function validSolanaAddress(address: string) {
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(address)) return false;
-  const alphabet = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-  let value = 0n;
-  for (const char of address) value = value * 58n + BigInt(alphabet.indexOf(char));
-  let bytes = 0;
-  while (value > 0n) { bytes++; value >>= 8n; }
-  return bytes + (address.match(/^1*/)?.[0].length ?? 0) === 32;
-}
+export { validSolanaAddress } from './solana-address.js';
 
 export async function handleTelegramUpdate(update: Update) {
   if (update.pre_checkout_query) { await answerStarsPreCheckout(update.pre_checkout_query); return; }
@@ -205,6 +199,16 @@ export async function handleTelegramUpdate(update: Update) {
     buttons.push([{ text: '← Discovery', callback_data: 'discovery' }]);
     return send(chatId, `${profile.name}\n${address}\n\nTwitter: ${profile.twitter ?? 'not provided'}\nTelegram: ${profile.telegram ?? 'not provided'}\nPnL: not available yet`, [...buttons, ...menu()]);
   }
+  if (command === '/claims' || command === 'claims' || (callback && command.startsWith('claims:'))) {
+    const accountId = await canonicalAccountId(userId, db);
+    if (command === '/claims' || command === 'claims') {
+      return telegramClaimScans.start(db, chatId, accountId, notice => send(chatId, notice));
+    }
+    if (!telegramClaimScans.action(db, chatId, accountId, command)) {
+      return send(chatId, 'This Claim Fund scan is no longer available. Use /claims to start a new live check.');
+    }
+    return;
+  }
   if (command === '/portfolio' || command === 'portfolio' || command.startsWith('portfolio:')) {
     const accountId = await canonicalAccountId(userId, db);
     try {
@@ -296,7 +300,7 @@ export async function handleTelegramUpdate(update: Update) {
   }
   if (['/start', '/help', '/cancel'].includes(command)) {
     await db.telegramChats.updateOne({ _id: chatId }, { $unset: { pendingAction: '' } });
-    return send(chatId, command === '/cancel' ? 'Wallet input cancelled.' : help());
+    return send(chatId, command === '/cancel' ? 'Wallet input cancelled.' : `${help()}\n\n/claims — check saved Solana wallets on Claim Fund`);
   }
   if (command.startsWith('remove:')) {
     const result = await withAccountMutation(userId, (database, session, accountId) => database.wallets.updateOne({ _id: command.slice(7), userId: accountId, deletedAt: null }, { $set: { deletedAt: new Date() } }, { session }));
@@ -384,6 +388,7 @@ export async function handleTelegramUpdate(update: Update) {
     if (page > 0) navigation.push({ text: '← Previous', callback_data: `wallets:${page - 1}` });
     if (wallets.length > TELEGRAM_WALLET_PAGE_SIZE) navigation.push({ text: 'Next →', callback_data: `wallets:${page + 1}` });
     if (navigation.length) buttons.push(navigation);
+    if (rows.length) buttons.push([CLAIM_FUND_BUTTON]);
     return send(chatId, rows.length ? rows.map(w => `${w.name}\n${w.address}`).join('\n\n') : 'No wallets yet. Use /add ADDRESS Name.', [...buttons, ...menu()]);
   }
   return send(chatId, help());

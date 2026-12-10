@@ -1,0 +1,223 @@
+import { randomBytes } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import type { Collections } from '../db.js';
+import { canonicalAccountId } from './accounts.js';
+import { lookupClaimFund, type ClaimLookup } from './claim-fund-live.js';
+import { validSolanaAddress } from './solana-address.js';
+import { telegramCall, TelegramError } from './telegram-api.js';
+
+export const CLAIM_FUND_BUTTON = { text: 'Check all wallets on claim.fund', callback_data: 'claims' };
+const MAX_ACTIVE = 6;
+const MAX_RECENT = 30;
+const RESULT_TTL_MS = 15 * 60_000;
+const MAX_RESULT_PAGE = 3_000;
+const COVERAGE = 'Claim Fund checks balances live. Discovery of new sources can lag its index, and some protocol pages or recovery options are only available on claim.fund.';
+type Wallet = { address: string; name: string };
+type Result = { wallet: Wallet; lookup: ClaimLookup };
+type Job = {
+  id: string; chatId: string; accountId: string; controller: AbortController;
+  status: 'running' | 'stopped' | 'finished' | 'failed';
+  total: number; results: Result[]; current?: Wallet; rateLimited?: boolean;
+  view?: number; expiresAt?: number; messageId?: number; edit?: Promise<void>;
+};
+type Button = { text: string; callback_data: string };
+
+function line(value: string | null | undefined, length = 120) {
+  return value?.replace(/\s+/gu, ' ').trim().slice(0, length) ?? '';
+}
+
+function atomicAmount({ raw, decimals, mint, symbol }: ClaimLookup['positions'][number]['assets'][number]) {
+  const digits = raw.replace(/^0+(?=\d)/, '').padStart(decimals + 1, '0');
+  const whole = (decimals ? digits.slice(0, -decimals) : digits).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  const fraction = decimals ? digits.slice(-decimals).replace(/0+$/, '') : '';
+  return `${whole}${fraction ? `.${fraction}` : ''} ${line(symbol, 24) || `${mint.slice(0, 5)}…${mint.slice(-5)}`}`;
+}
+
+function sourceLabel(status: string) {
+  switch (status) {
+    case 'paginated': return 'more pages on Claim Fund';
+    case 'unavailable': return 'unavailable';
+    case 'unsupported': return 'unsupported';
+    default: return 'incomplete';
+  }
+}
+
+function time(value: string | undefined) {
+  if (!value) return undefined;
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC` : undefined;
+}
+
+export function claimResultPages(results: readonly Result[]) {
+  const pages: string[] = [];
+  let text = '';
+  for (const { wallet, lookup } of results) {
+    const heading = `${line(wallet.name, 50) || 'Wallet'} · ${wallet.address.slice(0, 6)}…${wallet.address.slice(-6)}`;
+    const status = lookup.status === 'failed' ? 'Could not check'
+      : lookup.status === 'partial' ? 'Partial result' : lookup.positions.length ? 'Claims found' : 'Nothing found';
+    const entries = [status];
+    if (lookup.error) entries.push(line(lookup.error));
+    if (lookup.status === 'partial' && !lookup.positions.length) entries.push('No positions returned; some sources were not fully checked.');
+    const checkedAt = time(lookup.checkedAt), discoveryAt = time(lookup.discoveryAt);
+    if (checkedAt) entries.push(`Balances checked: ${checkedAt}`);
+    if (discoveryAt) entries.push(`Discovery index: ${discoveryAt}`);
+    for (const warning of lookup.warnings) if (line(warning)) entries.push(`Warning: ${line(warning, 240)}`);
+    for (const [source, state] of lookup.sources) entries.push(`${line(source, 50)}: ${sourceLabel(state)}`);
+    for (const position of lookup.positions) {
+      entries.push(`• ${line(position.protocol, 50)} · ${line(position.name || position.description || 'Claim opportunity')}`);
+      for (const token of position.assets) entries.push(`  ${atomicAmount(token)}`);
+      for (const token of position.rewardAssets) entries.push(`  Reward: ${atomicAmount(token)}`);
+    }
+
+    if (text && text.length + heading.length + entries[0].length + 4 > MAX_RESULT_PAGE) {
+      pages.push(text);
+      text = '';
+    }
+    text += `${text ? '\n\n' : ''}${heading}`;
+    for (const entry of entries) {
+      if (text.length + 1 + entry.length > MAX_RESULT_PAGE) {
+        pages.push(text);
+        text = `${heading} (continued)`;
+      }
+      text += `\n${entry}`;
+    }
+  }
+  if (text) pages.push(text);
+  return pages;
+}
+
+function scanMessage(job: Job) {
+  const pages = claimResultPages(job.results);
+  const view = Math.max(0, Math.min(job.view ?? pages.length - 1, pages.length - 1));
+  const label = job.status === 'running' ? 'Checking wallets' : job.status === 'stopped' ? 'Scan stopped'
+    : job.status === 'failed' ? 'Scan interrupted' : 'Scan finished';
+  const gaps = job.results.filter(result => result.lookup.status !== 'complete').length;
+  const text = [
+    `Claim Fund · ${label} (${job.results.length}/${job.total})`,
+    ...(job.status === 'running' && job.current ? [
+      `${job.rateLimited ? 'Waiting for Claim Fund’s rate limit' : 'Checking'} · ${line(job.current.name, 50)}`,
+    ] : []),
+    ...(gaps ? [`${gaps} incomplete or failed wallet ${gaps === 1 ? 'check' : 'checks'}.`] : []),
+    'Only saved public Solana addresses are sent. No signing or transactions.',
+    COVERAGE,
+    ...(pages.length ? ['', `Results ${view + 1}/${pages.length}`, pages[view]] : []),
+  ].join('\n');
+  const keyboard: Button[][] = [];
+  const nav: Button[] = [];
+  if (view > 0) nav.push({ text: '← Previous', callback_data: `claims:${job.id}:page:${view - 1}` });
+  if (view + 1 < pages.length) nav.push({ text: 'Next →', callback_data: `claims:${job.id}:page:${view + 1}` });
+  if (nav.length) keyboard.push(nav);
+  if (job.status === 'running') keyboard.push([{ text: 'Stop scan', callback_data: `claims:${job.id}:stop` }]);
+  return { text, link_preview_options: { is_disabled: true }, reply_markup: { inline_keyboard: keyboard } };
+}
+
+export function createTelegramClaimScans({ lookup = lookupClaimFund, call = telegramCall,
+  resolveAccount = canonicalAccountId, now = Date.now, wait = sleep } = {}) {
+  const jobs = new Map<string, Job>();
+  const cleanup = () => {
+    for (const [chat, job] of jobs) if (job.expiresAt !== undefined && job.expiresAt <= now()) jobs.delete(chat);
+    const recent = [...jobs.entries()].filter(([, job]) => job.expiresAt !== undefined).sort((a, b) => a[1].expiresAt! - b[1].expiresAt!);
+    for (const [chat] of recent.slice(0, Math.max(0, recent.length - MAX_RECENT))) jobs.delete(chat);
+  };
+  async function sameAccount(db: Collections, job: Job) {
+    const chat = await db.telegramChats.findOne({ _id: job.chatId }, { projection: { userId: 1, disabledAt: 1 } });
+    return !!chat && !chat.disabledAt && await resolveAccount(chat.userId ?? `telegram:${job.chatId}`, db) === job.accountId;
+  }
+  function edit(db: Collections, job: Job) {
+    // Queue edits to the same Telegram message; always render the latest state.
+    const pending = (job.edit ?? Promise.resolve()).then(async () => {
+      if (!job.messageId || !await sameAccount(db, job)) return;
+      const payload = scanMessage(job);
+      try {
+        await call('editMessageText', { chat_id: job.chatId, message_id: job.messageId, ...payload });
+      } catch (error) {
+        if (error instanceof TelegramError && error.code === 429 && error.retryAfter > 0 && error.retryAfter <= 30) {
+          await wait(error.retryAfter * 1000);
+          if (await sameAccount(db, job)) await call('editMessageText', { chat_id: job.chatId, message_id: job.messageId, ...scanMessage(job) });
+        } else if (error instanceof TelegramError && error.code === 403) job.controller.abort();
+      }
+    }).catch(() => undefined);
+    job.edit = pending;
+    return pending;
+  }
+  async function run(db: Collections, job: Job, wallets: Wallet[]) {
+    try {
+      for (const wallet of wallets) {
+        if (job.controller.signal.aborted) break;
+        job.current = wallet;
+        const result = await lookup(wallet.address, {
+          signal: job.controller.signal,
+          stillSaved: async () => {
+            if (!await sameAccount(db, job)) { job.controller.abort(); return false; }
+            return Boolean(await db.wallets.findOne({
+              userId: job.accountId, chain: 'solana', address: wallet.address, deletedAt: null,
+            }, { projection: { _id: 1 } }));
+          },
+          onRateLimit: () => { if (!job.rateLimited) { job.rateLimited = true; void edit(db, job); } },
+        });
+        if (job.controller.signal.aborted) break;
+        job.rateLimited = false;
+        job.results.push({ wallet, lookup: result });
+        job.current = wallets[job.results.length];
+        if (job.current) await edit(db, job);
+      }
+      job.status = job.controller.signal.aborted ? 'stopped' : 'finished';
+    } catch {
+      job.status = 'failed';
+    } finally {
+      job.current = undefined;
+      await edit(db, job);
+      job.expiresAt = now() + RESULT_TTL_MS;
+      cleanup();
+    }
+  }
+  async function start(db: Collections, chatId: string, accountId: string, reply: (text: string) => Promise<void>) {
+    cleanup();
+    const existing = jobs.get(chatId);
+    if (existing && existing.expiresAt === undefined) return reply('A Claim Fund scan is already running.');
+    if ([...jobs.values()].filter(job => job.expiresAt === undefined).length >= MAX_ACTIVE) {
+      return reply('Claim Fund scans are busy right now. Please try again shortly.');
+    }
+    const job: Job = { id: randomBytes(6).toString('hex'), chatId, accountId, controller: new AbortController(),
+      status: 'running', total: 0, results: [] };
+    jobs.set(chatId, job);
+    try {
+      const rows = await db.wallets.find({ userId: accountId, chain: 'solana', deletedAt: null },
+        { projection: { _id: 0, name: 1, address: 1 } }).toArray();
+      const seen = new Set<string>();
+      const wallets = rows.flatMap(wallet => {
+        if (!validSolanaAddress(wallet.address) || seen.has(wallet.address)) return [];
+        seen.add(wallet.address);
+        return [{ address: wallet.address, name: wallet.name }];
+      });
+      if (!wallets.length) {
+        jobs.delete(chatId);
+        return reply('No saved Solana wallets to check. Use /wallets to manage your list.');
+      }
+      job.total = wallets.length;
+      job.current = wallets[0];
+      const message = await call<{ message_id: number }>('sendMessage', { chat_id: chatId, ...scanMessage(job) });
+      job.messageId = message.message_id;
+      void run(db, job, wallets);
+    } catch (error) {
+      jobs.delete(chatId);
+      throw error;
+    }
+  }
+  function action(db: Collections, chatId: string, accountId: string, command: string) {
+    cleanup();
+    const job = jobs.get(chatId);
+    const [, id, operation, page] = command.split(':');
+    if (!job || job.id !== id || job.accountId !== accountId) return false;
+    if (operation === 'stop' && job.status === 'running') {
+      job.controller.abort();
+      job.status = 'stopped';
+    } else if (operation === 'page' && page && /^\d{1,5}$/.test(page)) job.view = Number(page);
+    else return false;
+    void edit(db, job);
+    return true;
+  }
+  return { start, action };
+}
+
+export const telegramClaimScans = createTelegramClaimScans();
