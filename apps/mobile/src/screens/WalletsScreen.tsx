@@ -21,7 +21,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import ReactNativeHapticFeedback from 'react-native-haptic-feedback';
 
-import { PayboxImport } from '../components/PayboxImport';
 import { ClaimFundWalletScan } from '../components/ClaimFundWalletScan';
 import { ShimmerBlock, ShimmerGroup } from '../components/Shimmer';
 import { addWallet, deleteWallet, getWallets } from '../api/client';
@@ -122,8 +121,6 @@ export function WalletsScreen() {
             <Plus color={colors.primaryInk} size={21} strokeWidth={2.7} />
           </Pressable>
         </View>
-
-        <PayboxImport wallets={wallets} onCreated={wallet => setWallets(current => current.some(item => item.id === wallet.id) ? current : [wallet, ...current])} />
 
         {(loading || wallets.length > 0) && (
           <>

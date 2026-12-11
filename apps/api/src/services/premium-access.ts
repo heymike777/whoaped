@@ -5,10 +5,19 @@ import { stakeFastConfig } from '../config/stakefast.js';
 import { stakeFastPremiumAccess } from './stakefast.js';
 const entitlementId = (userId: string) => `whoaped-premium:${userId}`;
 
-export async function paidPremiumAccess(userId: string, database?: Collections, session?: ClientSession, now = new Date()) {
+async function prepaidAccess(userId: string, database?: Collections, session?: ClientSession, now = new Date()) {
   const db = database ?? await collections();
   const grant = await db.accountEntitlements.findOne({ _id: entitlementId(userId), userId, provider: 'whoaped-billing', revokedAt: { $exists: false } }, { session });
   return { active: Boolean(grant?.expiresAt && grant.expiresAt > now), expiresAt: grant?.expiresAt ?? null };
+}
+export async function paidPremiumAccess(userId: string, database?: Collections, session?: ClientSession, now = new Date()) {
+  const db = database ?? await collections();
+  const prepaid = await prepaidAccess(userId, db, session, now);
+  const apple = await db.accountEntitlements.findOne({
+    userId, provider: 'revenuecat-ios', feature: 'premium', revokedAt: { $exists: false }, expiresAt: { $gt: now },
+  }, { session, sort: { expiresAt: -1 } });
+  const expiresAt = apple?.expiresAt && apple.expiresAt > (prepaid.expiresAt ?? now) ? apple.expiresAt : prepaid.expiresAt;
+  return { active: Boolean(expiresAt && expiresAt > now), expiresAt };
 }
 export async function premiumAccess(userId: string, database?: Collections, session?: ClientSession, now = new Date()) {
   const db = database ?? await collections();
@@ -27,7 +36,7 @@ async function setExpiry(db: Collections, session: ClientSession, userId: string
   }, { session, upsert: true });
 }
 export async function grantPaidOrder(db: Collections, session: ClientSession, order: PaymentOrderDocument, userId: string, paymentId: string, now: Date) {
-  const current = await paidPremiumAccess(userId, db, session, now);
+  const current = await prepaidAccess(userId, db, session, now);
   const start = new Date(Math.max(now.getTime(), current.expiresAt?.getTime() ?? 0));
   const end = new Date(start.getTime() + PREMIUM_PLANS[order.plan].days * 86400_000);
   const saved = await db.paymentOrders.updateOne({ _id: order._id, status: { $in: ['pending', 'expired'] } }, { $set: {

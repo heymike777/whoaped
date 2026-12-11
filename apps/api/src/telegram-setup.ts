@@ -22,7 +22,7 @@ await telegramCall('setMyCommands', { commands: [
   { command: 'settings', description: 'Transaction tracking preferences' },
   { command: 'cancel', description: 'Cancel wallet input' },
   ...(telegramStakingEnabled() ? [{ command: 'staking', description: '$WHOAPED staking and PRO status' }] : []),
-  { command: 'premium', description: 'WhoAped PRO status' },
+  { command: 'premium', description: 'WhoAped PRO plans and status' },
   { command: 'paysupport', description: 'Billing help and refund requests' },
   { command: 'help', description: 'Show commands' },
 ] });

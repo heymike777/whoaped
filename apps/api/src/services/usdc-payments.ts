@@ -7,7 +7,7 @@ import {
 import { findAssociatedTokenPda, getCreateAssociatedTokenIdempotentInstructionAsync, getTransferCheckedInstruction } from '@solana-program/token';
 import { getAddMemoInstruction } from '@solana-program/memo';
 import { collections, type PaymentOrderDocument } from '../db.js';
-import { BillingError, PREMIUM_PLANS, TOKEN_PROGRAM, USDC_MINT, type PremiumPlan } from '../config/premium.js';
+import { BillingError, PREMIUM_PLANS, TOKEN_PROGRAM, USDC_MINT, usdcCheckoutAvailable, type PremiumPlan } from '../config/premium.js';
 import { canonicalAccountId, withAccountMutation } from './accounts.js';
 import { grantPaidOrder } from './premium-access.js';
 import { refreshPaidTrackingPolicy } from './rate-limits.js';
@@ -25,7 +25,8 @@ async function rpc<T>(method: string, params: unknown[]): Promise<T> {
 }
 export async function createUsdcOrder(userId: string, plan: PremiumPlan, payer: string, requestKey: string) {
   const recipient = process.env.USDC_TREASURY_ADDRESS;
-  if (!recipient) throw new BillingError('USDC checkout is not available yet.');
+  if (!recipient || !usdcCheckoutAvailable()) throw new BillingError('USDC checkout is not available yet.');
+  if (payer === recipient) throw new BillingError('Select a wallet other than the payment recipient.');
   try { address(payer); address(recipient); } catch { throw new BillingError('Invalid payment wallet address.'); }
   const mint = address(USDC_MINT), tokenProgram = address(TOKEN_PROGRAM);
   const [source] = await findAssociatedTokenPda({ mint, owner: address(payer), tokenProgram });
@@ -33,7 +34,7 @@ export async function createUsdcOrder(userId: string, plan: PremiumPlan, payer: 
   const order = await withAccountMutation(userId, async (db, session, accountId) => {
     const existing = await db.paymentOrders.findOne({ userId: accountId, requestKey }, { session });
     if (existing) {
-      if (existing.provider !== 'usdc' || existing.plan !== plan || existing.payer !== payer || existing.status !== 'pending' || existing.expiresAt <= new Date()) throw new BillingError('This checkout was already used or expired. Check its payment status before starting another.');
+      if (existing.provider !== 'usdc' || existing.plan !== plan || existing.payer !== payer || existing.status !== 'pending' || existing.expiresAt.getTime() <= Date.now() + 180_000) throw new BillingError('This checkout was already used or is expiring. Check its payment status before starting another.');
       return existing;
     }
     const now = new Date();

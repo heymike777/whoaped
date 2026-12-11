@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { Alert, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { TelegramAccountCard } from '../components/TelegramAccountCard';
+import { PremiumCard } from '../components/PremiumCard';
 import { deleteAccount, getAccount, setTrackFailedTransactions } from '../api/client';
 import { enablePushNotifications, syncEnabledPushNotifications } from '../lib/notifications';
 import { type ThemeColors, layout, typography } from '../theme';
@@ -68,7 +68,7 @@ export function SettingsScreen({ onAccountDeleted }: { onAccountDeleted: () => v
 
   const confirmDeletion = () => {
     Alert.alert('Delete account?',
-      'This permanently removes your WhoAped watchlist and activity history, including any linked Telegram watchlist, and stops your alerts. Public blockchain records remain. We keep limited records of past payments for receipts, disputes, and refunds.',
+      'This permanently removes your WhoAped watchlist and activity history and stops alerts on connected devices. App Store subscriptions are managed separately in your Apple Account settings. Public blockchain records remain.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Delete account', style: 'destructive', onPress: async () => {
@@ -94,7 +94,7 @@ export function SettingsScreen({ onAccountDeleted }: { onAccountDeleted: () => v
       <Text style={styles.heading}>Settings</Text>
       <Text style={styles.subheading}>Account and preferences.</Text>
 
-      <TelegramAccountCard />
+      <PremiumCard />
 
       <View style={styles.section}>
         <Text style={styles.sectionLabel}>ACCOUNT</Text>

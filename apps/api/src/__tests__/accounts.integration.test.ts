@@ -52,6 +52,61 @@ async function pendingLink() {
 }
 
 describe('atomic Telegram account linking (real MongoDB replica set)', () => {
+  it('grants and revokes Apple PRO only after authenticated provider verification', async () => {
+    const config = {
+      PRO_IOS_ENABLED: 'true', REVENUECAT_IOS_PUBLIC_KEY: 'appl_test',
+      REVENUECAT_SECRET_KEY: 'sk_test', REVENUECAT_WEBHOOK_SECRET: 'test-secret-at-least-24-chars',
+      REVENUECAT_IOS_APP_ID: 'app_ios_test', REVENUECAT_IOS_MONTH_PRODUCT: 'pro.month',
+      REVENUECAT_IOS_YEAR_PRODUCT: 'pro.year', REVENUECAT_PRO_ENTITLEMENT: 'pro', REVENUECAT_SANDBOX_ONLY: 'false',
+    };
+    const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
+    Object.assign(process.env, config);
+    try {
+      const request = (path: string, method = 'GET', body?: unknown, bearer = 'mobile-token') => app.request(path, {
+        method, headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      const checkout = await (await request('/v1/billing/ios')).json() as { appUserId: string; sdkKey: string; secret?: string };
+      expect(checkout.appUserId).toMatch(/^wa_[a-f0-9-]+$/);
+      expect(checkout.sdkKey).toBe('appl_test');
+      expect(checkout.secret).toBeUndefined();
+      expect((await (await request('/v1/billing/ios')).json() as typeof checkout).appUserId).toBe(checkout.appUserId);
+      expect((await request('/v1/billing/ios/sync', 'POST', { appUserId: 'other', active: true })).status).toBe(409);
+
+      const event = { event: { type: 'CANCELLATION', app_id: config.REVENUECAT_IOS_APP_ID, environment: 'PRODUCTION', app_user_id: checkout.appUserId } };
+      expect((await request('/revenuecat/webhook', 'POST', event)).status).toBe(401);
+      const until = new Date(Date.now() + 30 * 24 * 3600_000).toISOString();
+      let refunded = false;
+      let checkedAt = Date.now();
+      const remote = vi.fn(async (url: string, init?: RequestInit) => {
+        if (!url.startsWith('https://api.revenuecat.com/v1/subscribers/')) return { ok: false };
+        expect(url.endsWith(checkout.appUserId)).toBe(true);
+        expect(init?.headers).toHaveProperty('Authorization', 'Bearer sk_test');
+        return { ok: true, json: async () => ({
+          request_date_ms: ++checkedAt,
+          subscriber: {
+            entitlements: { pro: { product_identifier: 'pro.month', expires_date: until } },
+            subscriptions: { 'pro.month': { expires_date: until, store: 'app_store', is_sandbox: false, refunded_at: refunded ? new Date().toISOString() : null } },
+          },
+        }) };
+      });
+      vi.stubGlobal('fetch', remote);
+      expect(await (await request('/v1/billing/ios/sync', 'POST', { appUserId: checkout.appUserId })).json()).toEqual({ appleActive: true });
+      expect(await (await request('/v1/account')).json()).toMatchObject({ premium: { active: true }, tracking: { tier: 'premium' } });
+
+      refunded = true;
+      process.env.PRO_IOS_ENABLED = 'false';
+      expect((await request('/revenuecat/webhook', 'POST', event, config.REVENUECAT_WEBHOOK_SECRET)).status).toBe(200);
+      expect(await (await request('/v1/account')).json()).toMatchObject({ premium: { active: false }, tracking: { tier: 'free' } });
+      expect(remote).toHaveBeenCalledTimes(2);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
   it('creates non-partial owner indexes and supports sorting active wallets in either direction', async () => {
     const ownerKey = { userId: 1 };
     const walletKey = { userId: 1, deletedAt: 1, createdAt: -1, _id: -1 } as const;
@@ -258,12 +313,12 @@ describe('atomic Telegram account linking (real MongoDB replica set)', () => {
     position.writeBigUInt64LE(1_000_000_000_000n, 72);
     expect(await (await request('/v1/account')).json()).toMatchObject({ premium: { active: true }, tracking: { tier: 'premium' } });
     await bot(4000, '/premium');
-    expect(botMessages.at(-1)).toContain('WhoAped Premium · Coming Soon');
-    expect(botMessages.at(-1)).not.toContain('Premium active until');
+    expect(botMessages.at(-1)).toContain('New purchases are not available in Telegram yet.');
+    expect(botMessages.at(-1)).not.toContain('Active until');
     const pausedMenu = botMessages.at(-1);
     vi.stubEnv('TELEGRAM_STAKING_ENABLED', 'true');
     await bot(4001, '/start');
-    expect(botButtons.at(-1)).toContainEqual({ text: '⭐ Staking & PRO', callback_data: 'staking' });
+    expect(botButtons.at(-1)).toContainEqual({ text: '⭐ PRO', callback_data: 'premium' });
     await bot(4002);
     expect(botMessages.at(-1)).toContain('PRO active through staking.');
     expect(botMessages.at(-1)).toContain('1,000,000 WHOAPED · locked');

@@ -1,8 +1,8 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { MongoServerError } from 'mongodb';
 import { z } from 'zod';
-import { BillingError } from '../config/premium.js';
-import { answerStarsPreCheckout, billingCatalog, createBillingSupport, PAYMENT_TERMS, settleStarsPayment } from './billing.js';
+import { BillingError, premiumPlan, starsPrices } from '../config/premium.js';
+import { answerStarsPreCheckout, billingCatalog, createBillingSupport, createStarsInvoice, PAYMENT_TERMS, settleStarsPayment } from './billing.js';
 import { TelegramError, telegramCall } from './telegram-api.js';
 import { telegramChatOwnerFilter } from './telegram-chat-owner.js';
 
@@ -12,7 +12,6 @@ import type { ParsedSolanaTransaction } from '../chains/solana.js';
 import { enrichActivityMetadata } from './token-metadata.js';
 import { AccountLinkError, canonicalAccountId, confirmTelegramLink, linkHash, previewTelegramLink, setTrackFailedTransactions, withAccountMutation } from './accounts.js';
 import { buildTokenActionLinks } from '../config/token-actions.js';
-import { stakingOffer } from '../config/staking.js';
 import { TELEGRAM_STAKING_URL, telegramStakingEnabled, telegramStakingSummary } from './telegram-staking.js';
 import { formatTelegramActivityGroup } from './telegram-activity-format.js';
 import type { BalancePrices } from './transaction-balances.js';
@@ -44,13 +43,13 @@ type Update = z.infer<typeof telegramUpdateSchema>;
 type Button = TelegramJobButton | { text: string; callback_data: string };
 const TELEGRAM_WALLET_LIMIT = 200;
 const TELEGRAM_WALLET_PAGE_SIZE = 10;
-const menu = (staking = telegramStakingEnabled()): Button[][] => [
+const menu = (): Button[][] => [
   [{ text: '➕ Add wallets', callback_data: 'add' }, { text: '➖ Remove wallets', callback_data: 'remove' }],
   [{ text: '👛 Wallets', callback_data: 'wallets' }, { text: '📊 Portfolio', callback_data: 'portfolio' }],
   [{ text: '⚙️ Settings', callback_data: 'settings' },
-    staking ? { text: '⭐ Staking & PRO', callback_data: 'staking' } : { text: '⭐ Premium', callback_data: 'premium' }],
+    { text: '⭐ PRO', callback_data: 'premium' }],
 ];
-const help = () => `WhoAped · Solana wallet tracker\n\n/add — add one or many wallets\n/remove — remove one or many wallets\n/wallets — manage wallets\n/portfolio — balances and USD values\n/settings — transaction preferences\n/cancel — cancel wallet input\n${telegramStakingEnabled() ? '/staking — $WHOAPED positions and PRO status' : '/premium — Premium status and token lock'}\n/paysupport — help with existing payments\n\nDetected confirmed transactions are sent directly to this chat. Failed onchain transactions are optional in /settings. Transactions that never land onchain cannot be detected.\n\nFree account limits: 20 transactions/minute, 100/hour, 300/day across all wallets. Exceeding a limit pauses tracking until quota becomes available. Transactions during a pause are not collected.`;
+const help = () => `WhoAped · Solana wallet tracker\n\n/add — add one or many wallets\n/remove — remove one or many wallets\n/wallets — manage wallets\n/portfolio — balances and USD values\n/settings — transaction preferences\n/cancel — cancel wallet input\n/premium — PRO plans and status\n/paysupport — billing help\n\nDetected confirmed transactions are sent directly to this chat. Failed onchain transactions are optional in /settings. Transactions that never land onchain cannot be detected.\n\nFree account limits: 20 transactions/minute, 100/hour, 300/day across all wallets. Exceeding a limit pauses tracking until quota becomes available. Transactions during a pause are not collected.`;
 const DISCOVERY_PAGE_SIZE = 8;
 function discoveryPage(profiles: Awaited<ReturnType<typeof getDiscoveryCatalog>>['profiles'], query: string, requestedPage: number) {
   const filtered = query ? profiles.filter(profile => `${profile.name} ${profile.address}`.toLowerCase().includes(query.toLowerCase())) : profiles;
@@ -128,7 +127,7 @@ export async function handleTelegramUpdate(update: Update) {
   if (message.successful_payment) {
     try {
       const access = await settleStarsPayment(chatId, message.successful_payment);
-      return send(chatId, `Payment confirmed. Premium is active until ${access.expiresAt?.toISOString()}. Your access is shared with the mobile app. No auto-renewal.`);
+      return send(chatId, `Payment confirmed. PRO is active until ${access.expiresAt?.toISOString()}. This payment does not auto-renew.`);
     } catch (error) {
       if (!(error instanceof BillingError)) throw error;
       const ticket = await createBillingSupport(userId, `Payment review: ${message.successful_payment.telegram_payment_charge_id}. ${error.message}`);
@@ -256,24 +255,30 @@ export async function handleTelegramUpdate(update: Update) {
     try { return send(chatId, `Billing request recorded. Reference: ${await createBillingSupport(userId, detail)}`); }
     catch (error) { if (error instanceof BillingError) return send(chatId, error.message); throw error; }
   }
-  if (['/staking', 'staking', '/premium', 'premium'].includes(command) && telegramStakingEnabled()) {
+  if (['/staking', 'staking'].includes(command) && telegramStakingEnabled()) {
     return send(chatId, await telegramStakingSummary(userId, db), [
       [{ text: 'Open staking', url: TELEGRAM_STAKING_URL }],
       [{ text: 'Refresh staking status', callback_data: 'staking' }],
-      ...menu(true),
+      ...menu(),
     ]);
   }
   if (command === '/staking' || command === 'staking') {
     return send(chatId, 'Staking is not available through this bot yet.');
   }
-  if (command === '/premium' || command === 'premium') {
+  if (['/premium', 'premium', '/pro', 'pro'].includes(command)) {
     const catalog = await billingCatalog(userId);
-    const status = catalog.premium.active ? `Premium active until ${catalog.premium.expiresAt?.toISOString()}.\n\n` : '';
-    const offer = stakingOffer();
-    return send(chatId, `${status}WhoAped Premium · Coming Soon\n\n60 transactions/minute · 1,000/hour · 3,000/day.\n\nPlanned: stake ${offer.amount.toLocaleString('en-US')} project tokens through Streamflow. Request unstaking at any time, then wait 7 days to withdraw.\n\nStaking and new purchases are not live. Do not send tokens to this bot or any address claiming to activate Premium.`, menu());
+    const status = catalog.premium.active ? `\nActive${catalog.premium.expiresAt ? ` until ${catalog.premium.expiresAt.toISOString().slice(0, 10)} (UTC)` : ''}.` : '';
+    const prices = starsPrices();
+    const plans = prices ? [
+      [{ text: `30 days · ⭐ ${prices.month.toLocaleString('en-US')}`, callback_data: 'purchase:month' }],
+      [{ text: `365 days · ⭐ ${prices.year.toLocaleString('en-US')}`, callback_data: 'purchase:year' }],
+    ] : [];
+    return send(chatId, `WhoAped PRO${status}\n\n60 transactions/minute · 1,000/hour · 3,000/day.\n\n${prices ? 'Pay once with Telegram Stars. No automatic renewal. For billing help: /paysupport.' : 'New purchases are not available in Telegram yet.'}`, [...plans, ...menu()]);
   }
   if (command.startsWith('purchase:')) {
-    return send(chatId, 'New Premium purchases are paused. Existing invoices and refunds remain supported via /paysupport. Do not send tokens to any address claiming to activate staking.');
+    try { await createStarsInvoice(userId, chatId, premiumPlan(command.slice('purchase:'.length))); }
+    catch (error) { if (error instanceof BillingError) return send(chatId, error.message); throw error; }
+    return;
   }
   const linkToken = command === '/start' && text.slice(rawCommand.length).trim().startsWith('link_')
     ? text.slice(rawCommand.length).trim().slice(5) : command.startsWith('connect:') ? command.slice(8) : null;

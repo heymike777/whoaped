@@ -276,7 +276,7 @@ export async function getSavedTelegramLink(): Promise<TelegramLink | null> {
 
 export type PremiumPlanId = 'month' | 'year';
 export type BillingCatalog = {
-  plans: Array<{ id: PremiumPlanId; label: string; days: number; usdc: number; stars: number }>;
+  plans: Array<{ id: PremiumPlanId; label: string; days: number; usdc: number }>;
   usdcAvailable: boolean; terms: string; termsVersion: string;
   premium: { active: boolean; expiresAt: string | null };
 };
@@ -285,6 +285,9 @@ export const getStakeOffer = () => apiFetch<StakeOffer>('/v1/staking/offer');
 export type UsdcCheckout = { id: string; transaction: string; amount: number; mint: string; recipient: string; reference: string; expiresAt: string };
 export type PaymentStatus = { id: string; status: 'pending' | 'paid' | 'expired' | 'refunded'; premiumUntil: string | null };
 export const getBillingCatalog = () => apiFetch<BillingCatalog>('/v1/billing/products');
+export type IosProCheckout = { available: false } | { available: true; sdkKey: string; appUserId: string; salesEnabled: boolean; products: Record<PremiumPlanId, string> };
+export const getIosProCheckout = () => apiFetch<IosProCheckout>('/v1/billing/ios');
+export const syncIosPro = (appUserId: string) => apiFetch<{ appleActive: boolean }>('/v1/billing/ios/sync', { method: 'POST', body: JSON.stringify({ appUserId }) });
 export const createUsdcCheckout = (plan: PremiumPlanId, payer: string, requestKey: string) => apiFetch<UsdcCheckout>('/v1/billing/usdc/orders', {
   method: 'POST', body: JSON.stringify({ plan, payer, requestKey, acceptsTerms: true }),
 });

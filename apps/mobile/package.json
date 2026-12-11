@@ -29,6 +29,7 @@
     "react-native-keychain": "^10.0.0",
     "react-native-linear-gradient": "^2.8.3",
     "react-native-permissions": "^5.4.4",
+    "react-native-purchases": "11.1.1",
     "react-native-safe-area-context": "^5.5.2",
     "react-native-svg": "^15.15.4",
     "react-native-webview": "^13.17.0"

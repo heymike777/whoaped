@@ -10,7 +10,7 @@ export type AccountLinkDocument = {
 // Provider event IDs remain unique across account merges; billing can grant entitlements here later.
 export type AccountEntitlementDocument = {
   _id: string; userId: string; provider: string; externalId: string;
-  feature: string; expiresAt?: Date; revokedAt?: Date; createdAt: Date;
+  feature: string; expiresAt?: Date; revokedAt?: Date; createdAt: Date; providerCheckedAt?: Date;
 };
 export type StakeFastChallengeDocument = {
   _id: string; challengeId: string; message: string; wallet: string; vault: string; expiresAt: Date;

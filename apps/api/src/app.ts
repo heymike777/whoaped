@@ -15,9 +15,10 @@ import { drainNotificationJobs } from './services/push.js';
 import { enrichActivityMetadata, warmActivityTokenMetadata } from './services/token-metadata.js';
 import { AccountLinkError, AccountUnavailableError, createTelegramLink, getAccount, setTrackFailedTransactions, withAccountMutation } from './services/accounts.js';
 import { deleteAccountForSession } from './services/account-deletion.js';
-import { BillingError } from './config/premium.js';
+import { BillingError, usdcCheckoutAvailable } from './config/premium.js';
 import { answerStarsPreCheckout, billingCatalog } from './services/billing.js';
-import { getPaymentOrder, reportUsdcSignature } from './services/usdc-payments.js';
+import { createUsdcOrder, getPaymentOrder, reportUsdcSignature } from './services/usdc-payments.js';
+import { revenueCatConfig, revenueCatCustomer, revenueCatWebhookSchema, syncRevenueCatCustomer, webhookCustomerIds } from './services/revenuecat.js';
 import { getTrackingStatus, setAccountTrackingPaused } from './services/rate-limits.js';
 import { authorizedTelegramWebhook, telegramUpdateSchema } from './services/telegram.js';
 import { completePayboxImport, createPayboxImport, deletePayboxImport, getPayboxImport, payboxAvailable } from './services/paybox.js';
@@ -52,6 +53,21 @@ app.use('*', async (context, next) => {
   return logger()(context, next);
 });
 app.use('*', cors({ origin: process.env.CORS_ORIGIN ?? '*', allowHeaders: ['Authorization', 'Content-Type'] }));
+
+app.post('/revenuecat/webhook', async (context) => {
+  const config = revenueCatConfig();
+  if (!config || !safeSecretEqual(context.req.header('authorization') ?? '', `Bearer ${config.webhook}`)) {
+    return context.json({ error: 'Unauthorized.' }, 401);
+  }
+  const parsed = revenueCatWebhookSchema.safeParse(await context.req.json().catch(() => null));
+  if (!parsed.success) return context.json({ error: 'Invalid event.' }, 400);
+  try {
+    for (const id of webhookCustomerIds(parsed.data.event, config)) await syncRevenueCatCustomer(id, config);
+    return context.json({ ok: true });
+  } catch {
+    return context.json({ error: 'Subscription verification unavailable.' }, 503);
+  }
+});
 
 app.post('/telegram/webhook', async (context) => {
   if (!authorizedTelegramWebhook(context.req.header('x-telegram-bot-api-secret-token') ?? '')) {
@@ -192,6 +208,22 @@ app.delete('/v1/account/telegram-link', async (context) => {
 });
 
 app.get('/v1/billing/products', async (context) => context.json(await billingCatalog(context.get('userId'), true)));
+app.get('/v1/billing/ios', async (context) => {
+  context.header('Cache-Control', 'no-store');
+  const config = revenueCatConfig();
+  if (!config) return context.json({ available: false as const });
+  return context.json({ available: true as const, ...await revenueCatCustomer(context.get('userId'), config) });
+});
+app.post('/v1/billing/ios/sync', async (context) => {
+  context.header('Cache-Control', 'no-store');
+  const config = revenueCatConfig();
+  if (!config) return context.json({ error: 'iOS purchases are unavailable.' }, 410);
+  const { appUserId } = await revenueCatCustomer(context.get('userId'), config);
+  const body = await context.req.json().catch(() => null);
+  if (body?.appUserId !== appUserId) return context.json({ error: 'WhoAped account changed. Reopen Settings and try again.' }, 409);
+  try { return context.json(await syncRevenueCatCustomer(appUserId, config) ?? { appleActive: false }); }
+  catch { return context.json({ error: 'Subscription verification unavailable. Try checking access again shortly.' }, 503); }
+});
 app.get('/v1/staking/offer', (context) => context.json(seekerStakingOffer()));
 app.get('/v1/stakefast/status', async (context) => {
   const config = stakeFastConfig();
@@ -254,7 +286,21 @@ app.get('/v1/stakefast/transactions/:signature', async (context) => {
   try { return context.json({ status: await stakeFastConfirmation(signature, lastValidBlockHeight, stakeFastConfig()) }); }
   catch { return context.json({ error: 'Transaction confirmation is temporarily unavailable.' }, 503); }
 });
-app.post('/v1/billing/usdc/orders', (context) => context.json({ error: 'Premium purchases are paused.' }, 410));
+app.post('/v1/billing/usdc/orders', async (context) => {
+  if (!usdcCheckoutAvailable()) return context.json({ error: 'Premium purchases are paused.' }, 410);
+  const order = z.object({
+    plan: z.enum(['month', 'year']), payer: stakingWallet, acceptsTerms: z.literal(true),
+    requestKey: z.string().regex(/^[A-Za-z0-9_-]{12,100}$/),
+  }).strict().safeParse(await context.req.json().catch(() => null));
+  if (!order.success) return context.json({ error: 'Invalid checkout request.' }, 400);
+  try {
+    const { plan, payer, requestKey } = order.data;
+    return context.json(await createUsdcOrder(context.get('userId'), plan, payer, requestKey), 201);
+  } catch (error) {
+    if (error instanceof BillingError) return context.json({ error: error.message }, 409);
+    throw error;
+  }
+});
 app.get('/v1/billing/orders/:id', async (context) => {
   try { return context.json(await getPaymentOrder(context.get('userId'), context.req.param('id'))); }
   catch (error) { if (error instanceof BillingError) return context.json({ error: error.message }, 404); throw error; }
