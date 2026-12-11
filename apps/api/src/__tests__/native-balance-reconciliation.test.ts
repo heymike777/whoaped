@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { solanaAdapter, type ParsedSolanaTransaction } from '../chains/solana.js';
 import type { TransactionDocument, WalletDocument } from '../db.js';
 import { reclassifyStoredActivities } from '../services/activity-reclassification.js';
-import { reconcileNativeBalanceChanges } from '../services/native-balance-reconciliation.js';
+import { needsNativeReconciliation, reconcileNativeBalanceChanges } from '../services/native-balance-reconciliation.js';
 import { formatTelegramActivity } from '../services/telegram-activity-format.js';
 import { transactionBalanceLines } from '../services/transaction-balances.js';
 
@@ -44,6 +44,103 @@ afterEach(() => {
 });
 
 describe('native SOL balance reconciliation', () => {
+  const candyRecipient = 'rent-recipient';
+  const candyMachine = 'candy-machine';
+  const claimFeeWallet = 'claim-fee-wallet';
+  const candyWithdraw: ParsedSolanaTransaction = {
+    signature: 'candy-withdraw', slot: 480_266_768, feePayer: candyRecipient, fee: 5_080,
+    nativeTransfers: [
+      { fromUserAccount: candyRecipient, toUserAccount: claimFeeWallet, amount: 678_426 },
+      { fromUserAccount: candyRecipient, toUserAccount: 'additional-fee-wallet', amount: 290_754 },
+    ],
+    instructions: [{
+      programId: 'cndyAnrLdpjq1Ssp1z8xxDsB8dxe7u4HLNxi2K5WXZ', instructionName: 'withdraw_funds',
+      decoded: { accounts: [
+        { name: 'candy_machine', pubkey: candyMachine },
+        { name: 'authority', pubkey: candyRecipient },
+      ] },
+    }],
+  };
+
+  function mockCandyRpc() {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true, json: async () => ({ result: {
+        transaction: { message: { accountKeys: [candyRecipient, candyMachine, claimFeeWallet] } },
+        meta: { preBalances: [2_225_901, 19_383_600, 15_263_498], postBalances: [20_635_241, 0, 15_941_924] },
+      } }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubEnv('HELIUS_API_KEY', 'test-key');
+    return fetchMock;
+  }
+
+  it('uses the wallet net SOL balance when a decoded Candy Machine withdrawal refunds rent directly', async () => {
+    const fetchMock = mockCandyRpc();
+    expect(needsNativeReconciliation(candyWithdraw, candyRecipient)).toBe(true);
+    expect(needsNativeReconciliation(candyWithdraw, claimFeeWallet)).toBe(false);
+    expect(transactionBalanceLines(candyWithdraw, candyRecipient, [])).toEqual(['Balance changes unavailable']);
+    expect(solanaAdapter.normalize(candyWithdraw, candyRecipient)).toEqual([]);
+    const corrected = await reconcileNativeBalanceChanges(candyWithdraw, [candyRecipient, claimFeeWallet]);
+    const activities = solanaAdapter.normalize(corrected, candyRecipient);
+    const watched = {
+      _id: 'wallet-1', userId: 'user-1', name: 'mainnet', address: candyRecipient,
+      chain: 'solana', status: 'active', createdAt: new Date(),
+    } as WalletDocument;
+
+    expect(corrected.nativeBalanceChanges).toEqual({ [candyRecipient]: 18_409_340 });
+    expect(activities[0]).toMatchObject({ kind: 'balance', title: '+0.01840934 SOL' });
+    expect(formatTelegramActivity(watched, corrected, activities)).toContain('• <code>+0.01840934 SOL</code>');
+    expect(transactionBalanceLines(corrected, claimFeeWallet, [])).toEqual(['+0.000678426 SOL']);
+    expect(await reconcileNativeBalanceChanges(corrected, [candyRecipient])).toBe(corrected);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('scopes the targeted lookup to the known program and accepts raw-only accounts from history', async () => {
+    const fetchMock = mockCandyRpc();
+    const instruction = candyWithdraw.instructions![0];
+    const history = { ...candyWithdraw, instructions: [{ ...instruction, decoded: null, rawAccounts: [candyMachine, candyRecipient] }] };
+    const unrelated = { ...history, instructions: [{ ...history.instructions[0], programId: 'other-program' }] };
+    const alreadyExact = { ...history, accountData: [{ account: candyRecipient, nativeBalanceChange: 18_409_340 }] };
+    expect(await reconcileNativeBalanceChanges(history, [candyRecipient])).toMatchObject({
+      nativeBalanceChanges: { [candyRecipient]: 18_409_340 },
+    });
+    expect(await reconcileNativeBalanceChanges(unrelated, [candyRecipient])).toBe(unrelated);
+    expect(await reconcileNativeBalanceChanges(alreadyExact, [candyRecipient])).toBe(alreadyExact);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('repairs the stale balance metadata in Activity without changing the historical time', async () => {
+    mockCandyRpc();
+    const occurredAt = new Date('2026-12-11T16:19:04Z');
+    const stored = {
+      _id: 'activity-1', userId: 'user-1', walletId: 'wallet-1', chain: 'solana', txHash: candyWithdraw.signature,
+      eventIndex: 0, slot: candyWithdraw.slot, kind: 'balance', title: '−0.00097426 SOL', detail: 'Balance change',
+      occurredAt, metadata: { balanceChanges: ['−0.00097426 SOL'], balanceChangesVersion: 2 },
+      createdAt: occurredAt,
+    } as TransactionDocument;
+    const watched = {
+      _id: stored.walletId, userId: stored.userId, name: 'mainnet', address: candyRecipient,
+      chain: 'solana', status: 'active', createdAt: occurredAt,
+    } as WalletDocument;
+    const updateEvent = vi.fn().mockResolvedValue({ matchedCount: 1 });
+    const updateTransaction = vi.fn().mockResolvedValue({ matchedCount: 1 });
+    const db = {
+      ingestionEvents: { find: vi.fn().mockReturnValue({ sort: vi.fn().mockReturnValue({
+        toArray: vi.fn().mockResolvedValue([{ _id: 'candy-event', externalId: candyWithdraw.signature, payload: candyWithdraw }]),
+      }) }), updateOne: updateEvent },
+      transactions: { updateOne: updateTransaction },
+    };
+
+    const [corrected] = await reclassifyStoredActivities([stored], new Map([[watched._id, watched]]), db as never);
+
+    expect(corrected).toMatchObject({
+      title: '+0.01840934 SOL', occurredAt,
+      metadata: { balanceChanges: ['+0.01840934 SOL'], balanceChangesVersion: 2 },
+    });
+    expect(updateEvent).toHaveBeenCalledOnce();
+    expect(updateTransaction).toHaveBeenCalledOnce();
+  });
+
   it('uses the exact pre/post balance for the Squads rent-refund transaction', async () => {
     const fetchMock = mockRpc();
     expect(solanaAdapter.normalize(parsed, wallet)[0].title).toBe('−0.00587432 SOL');

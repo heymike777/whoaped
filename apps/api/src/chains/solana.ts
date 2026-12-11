@@ -1,5 +1,6 @@
 import type { ChainAdapter, NormalizedActivity } from './types.js';
 import { buildDexTradeLink, buildTokenBuyLink } from '../config/dex-links.js';
+import { isCandyMachineRentWithdrawalFor } from '../services/native-balance-reconciliation.js';
 
 export type ParsedTokenTransfer = {
   fromUserAccount?: string | null;
@@ -905,12 +906,12 @@ function marketplaceNftActivity(
 
 function accountBalanceDeltas(transaction: ParsedSolanaTransaction, watchedAddress: string) {
   const deltas = new Map<string, number>();
+  const exact = transaction.nativeBalanceChanges?.[watchedAddress];
   let foundWatchedAccount = false;
   transaction.accountData?.forEach((account) => {
     if (account.account === watchedAddress) {
       foundWatchedAccount = true;
-      addDelta(deltas, 'SOL', (transaction.nativeBalanceChanges?.[watchedAddress]
-        ?? account.nativeBalanceChange ?? 0) / 1e9);
+      if (exact == null) addDelta(deltas, 'SOL', (account.nativeBalanceChange ?? 0) / 1e9);
     }
     account.tokenBalanceChanges?.forEach((change) => {
       if (change.userAccount !== watchedAddress) return;
@@ -924,14 +925,16 @@ function accountBalanceDeltas(transaction: ParsedSolanaTransaction, watchedAddre
       addDelta(deltas, tokenSymbol(change.mint), displayAmount(raw, decimals));
     });
   });
-  return foundWatchedAccount ? deltas : null;
+  if (!foundWatchedAccount) return null;
+  if (exact != null) addDelta(deltas, 'SOL', exact / 1e9);
+  return deltas;
 }
 
 function transferBalanceDeltas(transaction: ParsedSolanaTransaction, watchedAddress: string) {
   const deltas = new Map<string, number>();
   const exact = transaction.nativeBalanceChanges?.[watchedAddress];
   if (exact != null) addDelta(deltas, 'SOL', exact / 1e9);
-  else {
+  else if (!isCandyMachineRentWithdrawalFor(transaction, watchedAddress)) {
     transaction.nativeTransfers?.forEach((transfer) => {
       const amount = (transfer.amount ?? 0) / 1e9;
       if (transfer.toUserAccount === watchedAddress) addDelta(deltas, 'SOL', amount);

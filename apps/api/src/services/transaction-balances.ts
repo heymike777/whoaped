@@ -1,6 +1,6 @@
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 import type { NormalizedActivity } from '../chains/types.js';
-import { touchedByOpaqueInstruction } from './native-balance-reconciliation.js';
+import { isCandyMachineRentWithdrawalFor, touchedByOpaqueInstruction } from './native-balance-reconciliation.js';
 
 const symbols: Record<string, string> = {
   So11111111111111111111111111111111111111112: 'WSOL',
@@ -74,7 +74,8 @@ export function transactionBalanceDeltas(transaction: ParsedSolanaTransaction, a
   const failed = transaction.status === 'error' || transaction.transactionStatus === 'ERROR';
   let native = atomic(transaction.nativeBalanceChanges?.[address])
     ?? atomic(transaction.accountData?.find(account => account.account === address)?.nativeBalanceChange);
-  if (native == null) {
+  const missingWithdrawalBalance = !failed && native == null && isCandyMachineRentWithdrawalFor(transaction, address);
+  if (native == null && !missingWithdrawalBalance) {
     if (!failed && transaction.nativeTransfers != null) {
       native = 0n;
       for (const transfer of transaction.nativeTransfers) {
@@ -160,7 +161,7 @@ export function transactionBalanceDeltas(transaction: ParsedSolanaTransaction, a
   if (!deltas.length) {
     const hasAuthoritativeNative = transaction.nativeBalanceChanges?.[address] != null
       || transaction.accountData?.find(account => account.account === address)?.nativeBalanceChange != null;
-    const fallback = !hasAuthoritativeNative && touchedByOpaqueInstruction(transaction, address)
+    const fallback = missingWithdrawalBalance || (!hasAuthoritativeNative && touchedByOpaqueInstruction(transaction, address))
       ? 'Balance changes unavailable'
       : native != null || tokens.size ? 'No balance changes' : 'Balance changes unavailable';
     return { deltas, fallback };

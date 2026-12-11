@@ -5,6 +5,18 @@ type RpcTransaction = {
   meta?: { preBalances?: number[]; postBalances?: number[] };
 };
 
+const METAPLEX_CANDY_MACHINE_V2 = 'cndyAnrLdpjq1Ssp1z8xxDsB8dxe7u4HLNxi2K5WXZ';
+
+export function isCandyMachineRentWithdrawalFor(transaction: ParsedSolanaTransaction, address: string) {
+  // This decoded instruction closes the Candy Machine and credits its authority
+  // directly. Its refund does not appear among System Program transfers.
+  return transaction.instructions?.some((instruction) =>
+    instruction.programId === METAPLEX_CANDY_MACHINE_V2
+    && (instruction.instructionName ?? '').replace(/[^a-z]/gi, '').toLowerCase() === 'withdrawfunds'
+    && (instruction.rawAccounts?.includes(address)
+      || instruction.decoded?.accounts?.some((account) => account.pubkey === address))) ?? false;
+}
+
 function hasAccountClosure(transaction: ParsedSolanaTransaction, address: string) {
   return transaction.instructions?.some((instruction) =>
     (instruction.instructionName ?? '').replace(/[^a-z]/gi, '').toLowerCase().includes('close')
@@ -22,7 +34,8 @@ export function touchedByOpaqueInstruction(transaction: ParsedSolanaTransaction,
 export function needsNativeReconciliation(transaction: ParsedSolanaTransaction, address: string) {
   return transaction.nativeBalanceChanges?.[address] == null
     && transaction.accountData?.find((account) => account.account === address)?.nativeBalanceChange == null
-    && (hasAccountClosure(transaction, address) || touchedByOpaqueInstruction(transaction, address));
+    && (hasAccountClosure(transaction, address) || touchedByOpaqueInstruction(transaction, address)
+      || isCandyMachineRentWithdrawalFor(transaction, address));
 }
 
 export async function reconcileNativeBalanceChanges(
