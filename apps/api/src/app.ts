@@ -56,7 +56,7 @@ app.use('*', cors({ origin: process.env.CORS_ORIGIN ?? '*', allowHeaders: ['Auth
 
 app.post('/revenuecat/webhook', async (context) => {
   const config = revenueCatConfig();
-  if (!config || !safeSecretEqual(context.req.header('authorization') ?? '', `Bearer ${config.webhook}`)) {
+  if (!config?.webhook || !safeSecretEqual(context.req.header('authorization') ?? '', `Bearer ${config.webhook}`)) {
     return context.json({ error: 'Unauthorized.' }, 401);
   }
   const parsed = revenueCatWebhookSchema.safeParse(await context.req.json().catch(() => null));
@@ -211,14 +211,16 @@ app.get('/v1/billing/products', async (context) => context.json(await billingCat
 app.get('/v1/billing/ios', async (context) => {
   context.header('Cache-Control', 'no-store');
   const config = revenueCatConfig();
-  if (!config) return context.json({ available: false as const });
-  return context.json({ available: true as const, ...await revenueCatCustomer(context.get('userId'), config) });
+  const customer = config && await revenueCatCustomer(context.get('userId'), config);
+  return context.json(customer ? { available: true as const, ...customer } : { available: false as const });
 });
 app.post('/v1/billing/ios/sync', async (context) => {
   context.header('Cache-Control', 'no-store');
   const config = revenueCatConfig();
   if (!config) return context.json({ error: 'iOS purchases are unavailable.' }, 410);
-  const { appUserId } = await revenueCatCustomer(context.get('userId'), config);
+  const customer = await revenueCatCustomer(context.get('userId'), config);
+  if (!customer) return context.json({ error: 'iOS purchases are unavailable.' }, 410);
+  const { appUserId } = customer;
   const body = await context.req.json().catch(() => null);
   if (body?.appUserId !== appUserId) return context.json({ error: 'WhoAped account changed. Reopen Settings and try again.' }, 409);
   try { return context.json(await syncRevenueCatCustomer(appUserId, config) ?? { appleActive: false }); }

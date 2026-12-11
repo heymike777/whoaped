@@ -57,7 +57,7 @@ describe('atomic Telegram account linking (real MongoDB replica set)', () => {
       PRO_IOS_ENABLED: 'true', REVENUECAT_IOS_PUBLIC_KEY: 'appl_test',
       REVENUECAT_SECRET_KEY: 'sk_test', REVENUECAT_WEBHOOK_SECRET: 'test-secret-at-least-24-chars',
       REVENUECAT_IOS_APP_ID: 'app_ios_test', REVENUECAT_IOS_MONTH_PRODUCT: 'pro.month',
-      REVENUECAT_IOS_YEAR_PRODUCT: 'pro.year', REVENUECAT_PRO_ENTITLEMENT: 'pro', REVENUECAT_SANDBOX_ONLY: 'false',
+      REVENUECAT_IOS_YEAR_PRODUCT: 'pro.year', REVENUECAT_PRO_ENTITLEMENT: 'pro', REVENUECAT_SANDBOX_ACCOUNT_IDS: '',
     };
     const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
     Object.assign(process.env, config);
@@ -99,6 +99,74 @@ describe('atomic Telegram account linking (real MongoDB replica set)', () => {
       expect((await request('/revenuecat/webhook', 'POST', event, config.REVENUECAT_WEBHOOK_SECRET)).status).toBe(200);
       expect(await (await request('/v1/account')).json()).toMatchObject({ premium: { active: false }, tracking: { tier: 'free' } });
       expect(remote).toHaveBeenCalledTimes(2);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('only allows sandbox purchases and restores for the same allowlisted account, never after merging into a normal one', async () => {
+    const config = {
+      PRO_IOS_ENABLED: 'false', REVENUECAT_IOS_PUBLIC_KEY: 'appl_test',
+      REVENUECAT_SECRET_KEY: '', REVENUECAT_WEBHOOK_SECRET: '',
+      REVENUECAT_IOS_APP_ID: 'app_ios_test', REVENUECAT_IOS_MONTH_PRODUCT: 'pro.month',
+      REVENUECAT_IOS_YEAR_PRODUCT: 'pro.year', REVENUECAT_PRO_ENTITLEMENT: 'pro', REVENUECAT_SANDBOX_ACCOUNT_IDS: source,
+    };
+    const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
+    Object.assign(process.env, config);
+    try {
+      await db.users.insertOne({ _id: target, createdAt: now });
+      await db.sessions.insertOne({ _id: 'normal-session', userId: target, tokenHash: auth.hashToken('normal-token'),
+        createdAt: now, expiresAt: new Date(Date.now() + 60_000) });
+      const request = (path: string, token = 'mobile-token', body?: unknown) => app.request(path, {
+        method: body ? 'POST' : 'GET',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Build-Channel': 'TestFlight' },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      });
+      expect(await (await request('/v1/billing/ios', 'normal-token')).json()).toEqual({ available: false });
+      expect(await db.accountEntitlements.countDocuments()).toBe(0);
+      const checkout = await (await request('/v1/billing/ios')).json() as { appUserId: string; salesEnabled: boolean };
+      expect(checkout).toMatchObject({ available: true, salesEnabled: true, appUserId: expect.stringMatching(/^wa_sb_/) });
+      const until = new Date(Date.now() + 900_000).toISOString();
+      let checkedAt = Date.now();
+      let isSandbox = true;
+      const remote = vi.fn(async (url: string, init?: RequestInit) => {
+        if (!url.startsWith('https://api.revenuecat.com/v1/subscribers/')) return { ok: false };
+        expect(url.endsWith(checkout.appUserId)).toBe(true);
+        expect(init?.headers).toHaveProperty('Authorization', 'Bearer appl_test');
+        return { ok: true, json: async () => ({
+          request_date_ms: ++checkedAt,
+          subscriber: {
+            entitlements: { pro: { product_identifier: 'pro.month', expires_date: until } },
+            subscriptions: { 'pro.month': { expires_date: until, store: 'app_store', is_sandbox: isSandbox } },
+          },
+        }) };
+      });
+      vi.stubGlobal('fetch', remote);
+      const restore = { appUserId: checkout.appUserId };
+      expect((await request('/v1/billing/ios/sync', 'normal-token', restore)).status).toBe(410);
+      expect(remote).not.toHaveBeenCalled();
+      expect(await (await request('/v1/billing/ios/sync', 'mobile-token', restore)).json()).toEqual({ appleActive: true });
+      expect(await (await request('/v1/account')).json()).toMatchObject({ premium: { active: true }, tracking: { tier: 'premium' } });
+      expect(await (await request('/v1/account', 'normal-token')).json()).toMatchObject({ premium: { active: false }, entitlements: [] });
+      expect(await db.accountEntitlements.findOne({ externalId: checkout.appUserId })).toMatchObject({ provider: 'revenuecat-ios-sandbox', userId: source });
+
+      process.env.REVENUECAT_SANDBOX_ACCOUNT_IDS = '';
+      expect(await (await request('/v1/account')).json()).toMatchObject({ premium: { active: false }, entitlements: [] });
+      expect(await (await request('/v1/billing/ios')).json()).toEqual({ available: false });
+      process.env.REVENUECAT_SANDBOX_ACCOUNT_IDS = source;
+      isSandbox = false;
+      expect(await (await request('/v1/billing/ios/sync', 'mobile-token', restore)).json()).toEqual({ appleActive: false });
+      isSandbox = true;
+      expect(await (await request('/v1/billing/ios/sync', 'mobile-token', restore)).json()).toEqual({ appleActive: true });
+
+      const link = await pendingLink();
+      await accounts.confirmTelegramLink(link.token, '123');
+      expect(await db.accountEntitlements.findOne({ externalId: checkout.appUserId })).toBeNull();
+      expect(await (await request('/v1/account')).json()).toMatchObject({ id: target, premium: { active: false }, entitlements: [] });
+      expect((await request('/v1/billing/ios/sync', 'mobile-token', restore)).status).toBe(410);
     } finally {
       for (const [key, value] of Object.entries(previous)) {
         if (value === undefined) delete process.env[key];

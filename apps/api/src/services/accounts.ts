@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import type { ClientSession } from 'mongodb';
+import { APPLE_SANDBOX_PROVIDER, appleSandboxAllowed } from '../config/revenuecat.js';
 import { mergePaidAccess, premiumAccess } from './premium-access.js';
 import { getTrackingStatus, mergeAccountRateLimits } from './rate-limits.js';
 import { collections, withDatabaseTransaction, type Collections } from '../db.js';
@@ -49,7 +50,8 @@ export async function getAccount(userId: string) {
   const user = await db.users.findOne({ _id: accountId });
   const chat = await db.telegramChats.findOne(telegramChatOwnerFilter(accountId));
   const now = new Date();
-  const entitlements = await db.accountEntitlements.find({ userId: accountId, revokedAt: { $exists: false }, $or: [
+  const entitlements = await db.accountEntitlements.find({ userId: accountId, revokedAt: { $exists: false },
+    ...(!appleSandboxAllowed(accountId) && { provider: { $ne: APPLE_SANDBOX_PROVIDER } }), $or: [
     { expiresAt: { $exists: false } }, { expiresAt: { $gt: now } },
   ] }).toArray();
   const premium = await premiumAccess(accountId, db);
@@ -163,6 +165,8 @@ export async function mergeAccountData(db: Collections, session: ClientSession, 
   await db.payboxImports.updateMany({ userId: sourceId }, { $set: { userId: targetId } }, options);
   await db.notificationJobs.updateMany({ userId: sourceId }, { $set: { userId: targetId } }, options);
   await mergePaidAccess(db, session, sourceId, targetId, now);
+  // Test grants and sandbox customer identities never migrate to another account.
+  await db.accountEntitlements.deleteMany({ userId: sourceId, provider: APPLE_SANDBOX_PROVIDER }, options);
   await db.accountEntitlements.updateMany({ userId: sourceId }, { $set: { userId: targetId } }, options);
   await db.stakeFastWallets.updateMany({ userId: sourceId }, { $set: { userId: targetId } }, options);
   await db.stakeFastChallenges.deleteOne({ _id: sourceId }, options);

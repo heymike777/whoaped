@@ -1,6 +1,7 @@
 import type { ClientSession } from 'mongodb';
 import { collections, type Collections, type PaymentOrderDocument } from '../db.js';
 import { BillingError, PREMIUM_PLANS } from '../config/premium.js';
+import { APPLE_PRODUCTION_PROVIDER, APPLE_SANDBOX_PROVIDER, appleSandboxAllowed } from '../config/revenuecat.js';
 import { stakeFastConfig } from '../config/stakefast.js';
 import { stakeFastPremiumAccess } from './stakefast.js';
 const entitlementId = (userId: string) => `whoaped-premium:${userId}`;
@@ -13,8 +14,9 @@ async function prepaidAccess(userId: string, database?: Collections, session?: C
 export async function paidPremiumAccess(userId: string, database?: Collections, session?: ClientSession, now = new Date()) {
   const db = database ?? await collections();
   const prepaid = await prepaidAccess(userId, db, session, now);
+  const appleProviders = appleSandboxAllowed(userId) ? [APPLE_PRODUCTION_PROVIDER, APPLE_SANDBOX_PROVIDER] : [APPLE_PRODUCTION_PROVIDER];
   const apple = await db.accountEntitlements.findOne({
-    userId, provider: 'revenuecat-ios', feature: 'premium', revokedAt: { $exists: false }, expiresAt: { $gt: now },
+    userId, provider: { $in: appleProviders }, feature: 'premium', revokedAt: { $exists: false }, expiresAt: { $gt: now },
   }, { session, sort: { expiresAt: -1 } });
   const expiresAt = apple?.expiresAt && apple.expiresAt > (prepaid.expiresAt ?? now) ? apple.expiresAt : prepaid.expiresAt;
   return { active: Boolean(expiresAt && expiresAt > now), expiresAt };

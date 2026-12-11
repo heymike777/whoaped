@@ -1,40 +1,56 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { APPLE_PRODUCTION_PROVIDER, APPLE_SANDBOX_PROVIDER, appleSandboxAllowed, appleSandboxConfigured } from '../config/revenuecat.js';
 import { collections } from '../db.js';
 import { withAccountMutation } from './accounts.js';
 import { refreshPaidTrackingPolicy } from './rate-limits.js';
 
-const provider = 'revenuecat-ios';
-const rcId = /^wa_[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
-const rowId = (id: string) => `${provider}:${id}`;
+const rcId = /^wa_(sb_)?[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+const isSandboxId = (id: string) => id.startsWith('wa_sb_');
+const providerFor = (sandbox: boolean) => sandbox ? APPLE_SANDBOX_PROVIDER : APPLE_PRODUCTION_PROVIDER;
+const rowId = (provider: string, id: string) => `${provider}:${id}`;
 
 export function revenueCatConfig() {
   const sdkKey = process.env.REVENUECAT_IOS_PUBLIC_KEY?.trim();
-  const secret = process.env.REVENUECAT_SECRET_KEY?.trim();
-  const webhook = process.env.REVENUECAT_WEBHOOK_SECRET?.trim();
+  const rawSecret = process.env.REVENUECAT_SECRET_KEY?.trim();
+  const rawWebhook = process.env.REVENUECAT_WEBHOOK_SECRET?.trim();
+  const secret = rawSecret?.startsWith('sk_') ? rawSecret : null;
+  const webhook = rawWebhook && rawWebhook.length >= 24 ? rawWebhook : null;
+  const sandboxEnabled = appleSandboxConfigured();
   const month = process.env.REVENUECAT_IOS_MONTH_PRODUCT?.trim();
   const year = process.env.REVENUECAT_IOS_YEAR_PRODUCT?.trim();
-  if (!sdkKey?.startsWith('appl_') || !secret?.startsWith('sk_')
-    || !webhook || webhook.length < 24 || !month || !year || month === year || !process.env.REVENUECAT_IOS_APP_ID) return null;
+  if (!sdkKey?.startsWith('appl_') || (!sandboxEnabled && (!secret || !webhook))
+    || !month || !year || month === year || !process.env.REVENUECAT_IOS_APP_ID) return null;
   return { sdkKey, secret, webhook, products: { month, year },
     entitlement: process.env.REVENUECAT_PRO_ENTITLEMENT?.trim() || 'pro',
     appId: process.env.REVENUECAT_IOS_APP_ID,
-    sandboxOnly: process.env.REVENUECAT_SANDBOX_ONLY === 'true',
-    salesEnabled: process.env.PRO_IOS_ENABLED === 'true',
+    sandboxEnabled,
+    salesEnabled: Boolean(secret && webhook && process.env.PRO_IOS_ENABLED === 'true'),
   };
 }
 type Config = NonNullable<ReturnType<typeof revenueCatConfig>>;
 
 export async function revenueCatCustomer(userId: string, config: Config) {
+  // The HTTP session already resolved its canonical owner. During a closed beta, other users
+  // bypass even the account lock and no customer or entitlement records are written for them.
+  if (!appleSandboxAllowed(userId) && !config.salesEnabled) {
+    if (!config.secret || !config.webhook) return null;
+    const db = await collections();
+    if (!await db.accountEntitlements.findOne({ userId, provider: APPLE_PRODUCTION_PROVIDER }, { projection: { _id: 1 } })) return null;
+  }
   return withAccountMutation(userId, async (db, session, canonical) => {
+    const sandbox = appleSandboxAllowed(canonical);
+    const provider = providerFor(sandbox);
     let row = await db.accountEntitlements.findOne({ userId: canonical, provider }, { session, sort: { createdAt: 1, _id: 1 } });
+    const salesEnabled = sandbox || config.salesEnabled;
+    if (!salesEnabled && (!row || !config.secret || !config.webhook)) return null;
     if (!row) {
-      const externalId = `wa_${randomUUID()}`;
+      const externalId = `wa_${sandbox ? 'sb_' : ''}${randomUUID()}`;
       const createdAt = new Date();
-      row = { _id: rowId(externalId), provider, externalId, userId: canonical, feature: 'premium', revokedAt: createdAt, createdAt };
+      row = { _id: rowId(provider, externalId), provider, externalId, userId: canonical, feature: 'premium', revokedAt: createdAt, createdAt };
       await db.accountEntitlements.insertOne(row, { session });
     }
-    return { appUserId: row.externalId, sdkKey: config.sdkKey, products: config.products, salesEnabled: config.salesEnabled };
+    return { appUserId: row.externalId, sdkKey: config.sdkKey, products: config.products, salesEnabled };
   });
 }
 
@@ -53,7 +69,7 @@ const customerInfo = z.object({
   }),
 });
 
-export function verifiedAppleExpiry(input: unknown, config: Pick<Config, 'products' | 'entitlement' | 'sandboxOnly'>) {
+export function verifiedAppleExpiry(input: unknown, config: Pick<Config, 'products' | 'entitlement'> & { sandboxOnly: boolean }) {
   const result = customerInfo.parse(input);
   const checkedAt = new Date(result.request_date_ms);
   if (!Number.isFinite(checkedAt.getTime())) throw new Error('Invalid RevenueCat response timestamp');
@@ -70,16 +86,23 @@ export function verifiedAppleExpiry(input: unknown, config: Pick<Config, 'produc
 
 export async function syncRevenueCatCustomer(appUserId: string, config: Config) {
   if (!rcId.test(appUserId)) return null;
+  const sandbox = isSandboxId(appUserId);
+  const provider = providerFor(sandbox);
+  // This read-only v1 lookup supports the app-specific SDK key. Use it only for the closed sandbox;
+  // the production subscription path continues to require the server-side secret.
+  const key = sandbox ? config.sdkKey : config.secret;
+  if (!key || (sandbox && !config.sandboxEnabled)) return null;
   const db = await collections();
-  const row = await db.accountEntitlements.findOne({ _id: rowId(appUserId), provider });
-  if (!row) return null;
+  const row = await db.accountEntitlements.findOne({ _id: rowId(provider, appUserId), provider });
+  if (!row || (sandbox && !appleSandboxAllowed(row.userId))) return null;
   const response = await fetch(`https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(appUserId)}`, {
-    headers: { Authorization: `Bearer ${config.secret}`, Accept: 'application/json' },
+    headers: { Authorization: `Bearer ${key}`, Accept: 'application/json' },
     signal: AbortSignal.timeout(6000),
   });
   if (!response.ok) throw new Error('RevenueCat customer lookup failed');
-  const { checkedAt, expiresAt } = verifiedAppleExpiry(await response.json(), config);
+  const { checkedAt, expiresAt } = verifiedAppleExpiry(await response.json(), { ...config, sandboxOnly: sandbox });
   return withAccountMutation(row.userId, async (database, session, canonical) => {
+    if (sandbox && (canonical !== row.userId || !appleSandboxAllowed(canonical))) return null;
     const now = new Date();
     const write = await database.accountEntitlements.updateOne({
       _id: row._id, userId: canonical, provider,
@@ -104,9 +127,13 @@ export const revenueCatWebhookSchema = z.object({ event: z.object({
   transferred_from: z.array(z.string()).max(100).default([]), transferred_to: z.array(z.string()).max(100).default([]),
 }) });
 
-export function webhookCustomerIds(event: z.infer<typeof revenueCatWebhookSchema>['event'], config: Config) {
+export function webhookCustomerIds(event: z.infer<typeof revenueCatWebhookSchema>['event'], config: Pick<Config, 'appId' | 'sandboxEnabled'>) {
   if (event.app_id !== config.appId || event.type === 'TEST'
-    || (event.environment && event.environment !== (config.sandboxOnly ? 'SANDBOX' : 'PRODUCTION'))) return [];
+    || (event.environment && event.environment !== 'SANDBOX' && event.environment !== 'PRODUCTION')) return [];
   return [...new Set([event.app_user_id, event.original_app_user_id, ...event.aliases, ...event.transferred_from, ...event.transferred_to])]
-    .filter((id): id is string => Boolean(id && rcId.test(id)));
+    .filter((id): id is string => {
+      if (!id || !rcId.test(id)) return false;
+      if (isSandboxId(id)) return config.sandboxEnabled && event.environment !== 'PRODUCTION';
+      return event.environment !== 'SANDBOX';
+    });
 }

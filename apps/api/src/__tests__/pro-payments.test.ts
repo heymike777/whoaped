@@ -57,13 +57,17 @@ describe('RevenueCat iOS receipts', () => {
   it('filters webhook events by app and environment, and refreshes both sides of transfers', () => {
     const from = 'wa_8ffeed0a-970c-455b-9255-b68c00000001';
     const to = 'wa_8ffeed0a-970c-455b-9255-b68c00000002';
-    const rc = { ...config, sdkKey: '', secret: '', webhook: '', appId: 'app_pro', salesEnabled: true };
+    const rc = { appId: 'app_pro', sandboxEnabled: false };
     const { event } = revenueCatWebhookSchema.parse({ event: {
       type: 'TRANSFER', environment: 'PRODUCTION', app_id: rc.appId,
       transferred_from: [from, '$RCAnonymousID:abc'], transferred_to: [to, to],
     } });
     expect(webhookCustomerIds(event, rc)).toEqual([from, to]);
     expect(webhookCustomerIds({ ...event, environment: 'SANDBOX' }, rc)).toEqual([]);
+    const sandbox = 'wa_sb_8ffeed0a-970c-455b-9255-b68c00000003';
+    const beta = { ...rc, sandboxEnabled: true };
+    expect(webhookCustomerIds({ ...event, environment: 'SANDBOX', aliases: [sandbox, to] }, beta)).toEqual([sandbox]);
+    expect(webhookCustomerIds({ ...event, aliases: [sandbox] }, beta)).toEqual([from, to]);
     expect(webhookCustomerIds({ ...event, app_id: 'other' }, rc)).toEqual([]);
     vi.stubEnv('REVENUECAT_IOS_PUBLIC_KEY', '');
     expect(revenueCatConfig()).toBeNull();
