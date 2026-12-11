@@ -28,6 +28,7 @@ import {
   StakeFastLinkError, StakeFastPreflightUnavailableError, stakeFastWalletBalances, unlinkStakeFastWallet, whoApedVaultTotal,
 } from './services/stakefast.js';
 import { getDiscoveryCatalog } from './services/kolscan-discovery.js';
+import { searchDiscoveryProfiles } from './services/discovery-search.js';
 import { getPublicWalletStats, PUBLIC_STATS_RETRY_SECONDS, PUBLIC_STATS_TTL_SECONDS } from './services/public-stats.js';
 
 const walletSchema = z.object({
@@ -151,17 +152,11 @@ app.onError((error, context) => {
 });
 
 app.get('/v1/discovery', async context => {
-  const query = (context.req.query('q') ?? '').trim().toLocaleLowerCase().slice(0, 80);
+  const query = context.req.query('q') ?? '';
   const offset = Math.max(0, Math.min(10_000, Number(context.req.query('offset')) || 0));
   const limit = Math.max(1, Math.min(50, Number(context.req.query('limit')) || 30));
   const catalog = await getDiscoveryCatalog();
-  const matched = query
-    ? catalog.profiles.filter(profile =>
-        profile.name.toLocaleLowerCase().includes(query)
-        || profile.address.toLocaleLowerCase().includes(query)
-        || profile.twitter?.toLocaleLowerCase().includes(query)
-        || profile.telegram?.toLocaleLowerCase().includes(query))
-    : catalog.profiles;
+  const matched = searchDiscoveryProfiles(catalog.profiles, query);
   return context.json({
     data: matched.slice(offset, offset + limit),
     total: matched.length,

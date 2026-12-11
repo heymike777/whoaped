@@ -212,13 +212,12 @@ export async function registerPushToken(token: string, platform: string) {
 export type Account = {
   id: string;
   preferences: { trackFailedTransactions: boolean };
-  telegram: { connected: true; username: string | null; linkedAt?: string } | null;
   entitlements: Array<{ feature: string; expiresAt: string | null }>;
   premium?: { active: boolean; expiresAt: string | null };
   tracking?: { tier?: 'free' | 'premium'; paused: boolean; cooldownUntil: string | null; resuming: boolean; reason: string | null; limits: { minute: number; hour: number; day: number } };
 };
-export type TelegramLink = { url: string; code: string; expiresAt: string };
-const TELEGRAM_LINK_KEY = 'whoaped.telegram-link';
+// Clear any link stored by an older build when the user deletes their account.
+const LEGACY_TELEGRAM_LINK_KEY = 'whoaped.telegram-link';
 
 export async function wasAccountDeleted() {
   return (await AsyncStorage.getItem(ACCOUNT_DELETED_KEY)) === 'true';
@@ -251,7 +250,7 @@ async function deleteAccountAndClearDevice() {
     }
   }
   await AsyncStorage.multiRemove([LOCAL_WALLETS_KEY, PENDING_PREMIUM_PAYMENT_KEY]);
-  await Keychain.resetGenericPassword({ service: TELEGRAM_LINK_KEY });
+  await Keychain.resetGenericPassword({ service: LEGACY_TELEGRAM_LINK_KEY });
   await AsyncStorage.setItem(ACCOUNT_DELETED_KEY, 'true');
   await Keychain.resetGenericPassword({ service: SESSION_KEY });
 }
@@ -260,20 +259,6 @@ export const getAccount = () => apiFetch<Account>('/v1/account');
 export const setTrackFailedTransactions = (enabled: boolean) => apiFetch<{ preferences: Account['preferences'] }>('/v1/account/preferences', {
   method: 'PATCH', body: JSON.stringify({ trackFailedTransactions: enabled }),
 });
-export const createTelegramLink = () => apiFetch<TelegramLink>('/v1/account/telegram-link', { method: 'POST' });
-export const cancelTelegramLink = () => apiFetch('/v1/account/telegram-link', { method: 'DELETE' });
-export async function saveTelegramLink(link: TelegramLink | null) {
-  if (!link) { await Keychain.resetGenericPassword({ service: TELEGRAM_LINK_KEY }); return; }
-  await Keychain.setGenericPassword('telegram-link', JSON.stringify(link), {
-    service: TELEGRAM_LINK_KEY, accessible: Keychain.ACCESSIBLE.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
-  });
-}
-export async function getSavedTelegramLink(): Promise<TelegramLink | null> {
-  const saved = await Keychain.getGenericPassword({ service: TELEGRAM_LINK_KEY });
-  if (!saved) return null;
-  try { return JSON.parse(saved.password) as TelegramLink; } catch { return null; }
-}
-
 export type PremiumPlanId = 'month' | 'year';
 export type BillingCatalog = {
   plans: Array<{ id: PremiumPlanId; label: string; days: number; usdc: number }>;
@@ -293,11 +278,3 @@ export const createUsdcCheckout = (plan: PremiumPlanId, payer: string, requestKe
 });
 export const confirmUsdcPayment = (id: string, signature: string) => apiFetch<PaymentStatus>(`/v1/billing/orders/${encodeURIComponent(id)}/confirm`, { method: 'POST', body: JSON.stringify({ signature }) });
 export const getPaymentStatus = (id: string) => apiFetch<PaymentStatus>(`/v1/billing/orders/${encodeURIComponent(id)}`);
-
-export type PayboxWallet = { name: string; address: string };
-export type PayboxImport = { status: 'pending' | 'processing' | 'ready' | 'error'; wallets: PayboxWallet[] };
-export const getPayboxAvailability = () => API_URL
-  ? apiFetch<{ available: boolean }>('/v1/integrations/paybox') : Promise.resolve({ available: false });
-export const startPayboxImport = () => apiFetch<{ id: string; url: string }>('/v1/integrations/paybox/imports', { method: 'POST' });
-export const getPayboxImport = (id: string) => apiFetch<PayboxImport>(`/v1/integrations/paybox/imports/${encodeURIComponent(id)}`);
-export const cancelPayboxImport = (id: string) => apiFetch(`/v1/integrations/paybox/imports/${encodeURIComponent(id)}`, { method: 'DELETE' });

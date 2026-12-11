@@ -343,7 +343,8 @@ async function enrichNftActivity(activity: NormalizedActivity) {
   if (!event.mint) return activity;
   const token = (await resolveTokenMetadata([event.mint], true)).get(event.mint) ?? {};
   const name = token.name?.trim().slice(0, 80) || `${event.mint.slice(0, 6)}…${event.mint.slice(-6)}`;
-  const verb = event.action === 'list' ? 'Listed' : event.action === 'delist' ? 'Delisted'
+  const verb = event.action === 'royalty' ? 'Received royalties for'
+    : event.action === 'list' ? 'Listed' : event.action === 'delist' ? 'Delisted'
     : event.action === 'sale' ? activity.title.startsWith('Bought') ? 'Bought' : 'Sold'
       : event.action === 'bid' ? 'Bid on' : event.action === 'mint' ? 'Minted'
         : event.action === 'receive' ? 'Received' : event.action === 'send' ? 'Sent'
