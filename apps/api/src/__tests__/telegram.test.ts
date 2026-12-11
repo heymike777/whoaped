@@ -29,7 +29,7 @@ describe('Telegram tracker', () => {
   beforeEach(() => {
     vi.resetAllMocks(); vi.stubEnv('TELEGRAM_BOT_TOKEN', 'test-token');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true, result: {} }) }));
-    mocks.walletCount.mockResolvedValue(0); mocks.walletUpdate.mockResolvedValue({ matchedCount: 1 });
+    mocks.walletCount.mockResolvedValue(0); mocks.walletUpdate.mockResolvedValue({ matchedCount: 1, upsertedCount: 1 });
     mocks.userFind.mockResolvedValue({ trackFailedTransactions: true });
     discoveryMocks.catalog.mockResolvedValue({ profiles: [{ address, name: 'Example KOL', twitter: 'https://x.com/example', telegram: 'https://t.me/example' }], importedAt: new Date().toISOString() });
   });
@@ -44,7 +44,7 @@ describe('Telegram tracker', () => {
     expect(JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string).text).toContain('Example KOL');
   });
   it('shows Discovery profiles, social links and explicit unavailable PnL', async () => {
-    await handleTelegramUpdate(update('/discovery Example'));
+    await handleTelegramUpdate(update('/discovery @example'));
     const list = JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string);
     expect(list.text).toContain('Example KOL');
     expect(list.reply_markup.inline_keyboard.flat()).toContainEqual(expect.objectContaining({ callback_data: `discovery:view:${address}` }));
@@ -57,14 +57,26 @@ describe('Telegram tracker', () => {
       expect.objectContaining({ callback_data: `discovery:track:${address}` }),
     ]));
   });
-  it('tracks a selected Discovery wallet only once', async () => {
+  it('tracks a selected Discovery wallet only once and can track it again after removal', async () => {
     const callback = { id: 'track', data: `discovery:track:${address}`, from: { id: 123 }, message: { chat: { id: 123, type: 'private' } } };
     await handleTelegramUpdate({ update_id: 3, callback_query: callback });
-    expect(mocks.walletUpdate).toHaveBeenCalledWith({ _id: `tg:discovery:123:${address}` }, { $setOnInsert: expect.objectContaining({ userId: 'telegram:123', address, name: 'Example KOL' }) }, expect.objectContaining({ upsert: true }));
+    expect(mocks.walletUpdate).toHaveBeenCalledWith({ _id: `tg:discovery:123:3:${address}` }, { $setOnInsert: expect.objectContaining({ userId: 'telegram:123', address, name: 'Example KOL' }) }, expect.objectContaining({ upsert: true }));
     mocks.walletFind.mockResolvedValue(wallet);
     await handleTelegramUpdate({ update_id: 4, callback_query: callback });
     expect(mocks.walletUpdate).toHaveBeenCalledTimes(1);
     expect(JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string).text).toContain('already tracked');
+    mocks.walletFind.mockResolvedValue(null);
+    await handleTelegramUpdate({ update_id: 5, callback_query: callback });
+    expect(mocks.walletUpdate).toHaveBeenLastCalledWith({ _id: `tg:discovery:123:5:${address}` }, { $setOnInsert: expect.objectContaining({ deletedAt: null }) }, expect.objectContaining({ upsert: true }));
+    expect(JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string).text).toContain('Tracking enabled');
+  });
+  it('does not describe liquidity fees as creator fees', () => {
+    const { text } = telegramGroupNotification([{ wallet, activities: [{ ...activity, kind: 'claim',
+      title: 'Claimed LP fees', source: 'Meteora DAMM v2',
+      metadata: { claim: { type: 'lp_fee', assets: [{ symbol: 'USDC', amount: 2.5 }] } },
+    }] }], transaction);
+    expect(text).toContain('Claimed <b>2.5 USDC</b> in LP fees');
+    expect(text).not.toContain('creator fees');
   });
   it('does not expose Discovery reports to other Telegram users', async () => {
     discoveryMocks.admin.mockResolvedValue(false);

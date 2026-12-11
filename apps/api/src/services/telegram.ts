@@ -20,6 +20,7 @@ import { formatPortfolio, getPortfolioSnapshot } from './telegram-portfolio.js';
 import { CLAIM_FUND_BUTTON, telegramClaimScans } from './telegram-claim-fund.js';
 import { validSolanaAddress } from './solana-address.js';
 import { claimDiscoveryReportChat, formatDiscoveryReport, getDiscoveryCatalog, isDiscoveryReportAdmin } from './kolscan-discovery.js';
+import { searchDiscoveryProfiles } from './discovery-search.js';
 
 const starsPaymentSchema = z.object({ currency: z.string(), total_amount: z.number().int().positive(), invoice_payload: z.string().max(128), telegram_payment_charge_id: z.string().min(1).max(256) });
 const messageSchema = z.object({
@@ -52,7 +53,7 @@ const menu = (): Button[][] => [
 const help = () => `WhoAped · Solana wallet tracker\n\n/add — add one or many wallets\n/remove — remove one or many wallets\n/wallets — manage wallets\n/portfolio — balances and USD values\n/settings — transaction preferences\n/cancel — cancel wallet input\n/premium — PRO plans and status\n/paysupport — billing help\n\nDetected confirmed transactions are sent directly to this chat. Failed onchain transactions are optional in /settings. Transactions that never land onchain cannot be detected.\n\nFree account limits: 20 transactions/minute, 100/hour, 300/day across all wallets. Exceeding a limit pauses tracking until quota becomes available. Transactions during a pause are not collected.`;
 const DISCOVERY_PAGE_SIZE = 8;
 function discoveryPage(profiles: Awaited<ReturnType<typeof getDiscoveryCatalog>>['profiles'], query: string, requestedPage: number) {
-  const filtered = query ? profiles.filter(profile => `${profile.name} ${profile.address}`.toLowerCase().includes(query.toLowerCase())) : profiles;
+  const filtered = searchDiscoveryProfiles(profiles, query);
   const lastPage = Math.max(0, Math.ceil(filtered.length / DISCOVERY_PAGE_SIZE) - 1);
   const page = Math.max(0, Math.min(lastPage, requestedPage));
   const rows = filtered.slice(page * DISCOVERY_PAGE_SIZE, (page + 1) * DISCOVERY_PAGE_SIZE);
@@ -62,7 +63,7 @@ function discoveryPage(profiles: Awaited<ReturnType<typeof getDiscoveryCatalog>>
   if (page < lastPage) navigation.push({ text: 'Next →', callback_data: `discovery:page:${page + 1}` });
   if (navigation.length) buttons.push(navigation);
   const heading = query ? `Discovery · “${query}”` : 'Discovery · Solana KOLs';
-  const text = `${heading}\n${filtered.length} profiles · page ${page + 1}/${lastPage + 1}\n\n${rows.length ? rows.map((profile, index) => `${page * DISCOVERY_PAGE_SIZE + index + 1}. ${profile.name}\n${profile.address.slice(0, 6)}…${profile.address.slice(-6)}`).join('\n\n') : 'No matching profiles.'}\n\nSelect a profile to see social links and track its wallet. Search: /discovery name or address.`;
+  const text = `${heading}\n${filtered.length} profiles · page ${page + 1}/${lastPage + 1}\n\n${rows.length ? rows.map((profile, index) => `${page * DISCOVERY_PAGE_SIZE + index + 1}. ${profile.name}\n${profile.address.slice(0, 6)}…${profile.address.slice(-6)}`).join('\n\n') : 'No matching profiles.'}\n\nSelect a profile to see social links and track its wallet. Search: /discovery followed by a name, wallet address or @handle.`;
   return { text, buttons: [...buttons, ...menu()] };
 }
 const addPrompt = 'Send one or many wallets, one per line, in this format:\nADDRESS Name\nADDRESS Another name\n\nYou can also send /add followed by the list. Use /cancel to cancel.';
@@ -174,14 +175,15 @@ export async function handleTelegramUpdate(update: Update) {
         if (await database.wallets.findOne({ userId: accountId, address, deletedAt: null }, options)) return 'already';
         if (await database.wallets.countDocuments({ userId: accountId, deletedAt: null }, options) >= TELEGRAM_WALLET_LIMIT) return 'limit';
         try {
-          await database.wallets.updateOne({ _id: `tg:discovery:${chatId}:${address}` }, { $setOnInsert: {
+          // A newly tapped Track action needs a new ID if the old wallet was removed.
+          const result = await database.wallets.updateOne({ _id: `tg:discovery:${chatId}:${update.update_id}:${address}` }, { $setOnInsert: {
             userId: accountId, name: profile.name.slice(0, 40), address, chain: 'solana', status: 'active', createdAt: new Date(), deletedAt: null,
           } }, { ...options, upsert: true });
+          return result.upsertedCount ? 'added' : 'already';
         } catch (error) {
           if (error instanceof MongoServerError && error.code === 11000) return 'already';
           throw error;
         }
-        return 'added';
       });
       if (result === 'added') await recordEvent('wallet_added', 'discovery')
         .catch(error => console.error('Telegram Discovery wallet analytics failed', error));

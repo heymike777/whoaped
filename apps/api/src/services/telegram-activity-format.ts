@@ -105,7 +105,8 @@ function actionLines(activity: NormalizedActivity | undefined, transaction: Pars
       const label = limited(nft.name, 80) || limited(nft.mint, 44) || 'NFT';
       const price = typeof nft.priceSol === 'number' && Number.isFinite(nft.priceSol)
         ? ` for <b>${html(amount(nft.priceSol))} SOL</b>` : '';
-      const verb = nft.action === 'list' ? 'Listed' : nft.action === 'delist' ? 'Delisted'
+      const verb = nft.action === 'royalty' ? 'Received royalties for'
+        : nft.action === 'list' ? 'Listed' : nft.action === 'delist' ? 'Delisted'
         : nft.action === 'bid' ? 'Bid on' : nft.action === 'mint' ? 'Minted'
           : nft.action === 'receive' ? 'Received' : nft.action === 'send' ? 'Sent'
             : nft.action === 'transfer' ? 'Transferred' : nft.action === 'burn' ? 'Burned'
@@ -115,8 +116,15 @@ function actionLines(activity: NormalizedActivity | undefined, transaction: Pars
   }
   if (activity.kind === 'claim') {
     const claim = record(metadata?.claim);
+    if (claim?.type === 'lp_fee' || claim?.type === 'reward' || claim?.type === 'fee_reward') {
+      const label = claim.type === 'lp_fee' ? 'LP fees' : claim.type === 'reward' ? 'rewards' : 'fees and rewards';
+      const assets = Array.isArray(claim.assets) ? claim.assets.slice(0, 3).map(tokenLeg).filter(Boolean) : [];
+      return [assets.length ? `Claimed <b>${html(assets.join(' + '))}</b> in ${label}` : `Claimed ${label}`];
+    }
     const quantity = typeof claim?.amountSol === 'number' && Number.isFinite(claim.amountSol) && claim.amountSol > 0
       ? new Intl.NumberFormat('en-US', { maximumFractionDigits: 9 }).format(claim.amountSol) : '';
+    const assets = Array.isArray(claim?.assets) ? claim.assets.slice(0, 3).map(tokenLeg).filter(Boolean) : [];
+    if (assets.length) return [`Claimed <b>${html(assets.join(' + '))}</b> in creator fees`];
     return [quantity ? `Claimed <b>${html(quantity)} SOL</b> in creator fees` : 'Claimed creator fees'];
   }
   if (activity.kind === 'transfer' || activity.kind === 'balance') {

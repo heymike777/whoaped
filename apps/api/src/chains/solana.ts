@@ -1,3 +1,4 @@
+import { getBase58Encoder } from '@solana/kit';
 import type { ChainAdapter, NormalizedActivity } from './types.js';
 import { buildDexTradeLink, buildTokenBuyLink } from '../config/dex-links.js';
 import { isCandyMachineRentWithdrawalFor } from '../services/native-balance-reconciliation.js';
@@ -36,6 +37,7 @@ export type ParsedInstruction = {
   programName?: string | null;
   instructionName?: string | null;
   rawAccounts?: string[];
+  rawData?: string;
   summary?: ParsedSummary | null;
   decoded?: {
     args?: Record<string, unknown>;
@@ -72,18 +74,32 @@ export type ParsedSolanaTransaction = {
 const KNOWN_SYMBOLS: Record<string, string> = {
   So11111111111111111111111111111111111111112: 'SOL',
   EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: 'USDC',
-  Es9vMFrzaCERmJfrF4H2FYDshorBZG77ZK1k3m1dAWF: 'USDT',
+  Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 'USDT',
 };
 
 const METAPLEX_CORE_PROGRAM = 'CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d';
 const MAGIC_EDEN_M2_PROGRAM = 'M2mx93ekt1fmXSVkTrUL9xVFHkmME8HTUi5Cyc5aF7K';
+const MAGIC_EDEN_MMM_PROGRAM = 'mmm3XBJg5gk8XJxEKBvdgptZz6SgK4tXvn36sodowMc';
 const TENSOR_MARKETPLACE_PROGRAM = 'TCMPhJdwDryooaGtiocG1u3xcYbRpiJzb283XfCZsDp';
 const SQUADS_V4_PROGRAM = 'SQDS4ep65T869zMMBKyuUq6aD6EgTu8psMjkvj52pCf';
 const PUMP_FUN_PROGRAM = '6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P';
 const PUMP_AMM_PROGRAM = 'pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA';
+const METEORA_DAMM_V2_PROGRAM = 'cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG';
+const METEORA_DAMM_V1_PROGRAM = 'Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB';
+const METEORA_DLMM_PROGRAM = 'LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo';
+const METEORA_DBC_PROGRAM = 'dbcij3LWUppWqq96dh6gJWwBifmcGfLSB5D4DuSMaqN';
+const LIFINITY_V2_PROGRAM = '2wT8Yq49kHgDzXuPxZSaeLaH1qbmGXtEyPy64bL7aD3c';
+const SOLFI_V2_PROGRAM = 'SV2EYYJyRz2YhfXwXnhNAevDEui5Q6yrfyo13WtupPF';
+const RAYDIUM_LAUNCHLAB_PROGRAM = 'LanMV9sAd7wArD4vJFi2qDdfnVhFxYSUg6eADduJ3uj';
+const ORCA_WHIRLPOOLS_PROGRAM = 'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc';
+const RAYDIUM_CLMM_PROGRAM = 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK';
+const RAYDIUM_CPMM_PROGRAM = 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C';
+const RAYDIUM_AMM_V4_PROGRAM = '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8';
+const PHOENIX_PROGRAM = 'PhoeNiXZ8ByJGLkxNfZRnkUfjvmuYqLR89jjFHGqdXY';
+const OPENBOOK_V2_PROGRAM = 'opnb2LAfJYbRMAHHvqjCwQxanZn7ReEHp1k81EohpZb';
 const SOL_MINT = 'So11111111111111111111111111111111111111112';
 const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
-const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYDshorBZG77ZK1k3m1dAWF';
+const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
 const SYSTEM_PROGRAM = '11111111111111111111111111111111';
 const TOKEN_PROGRAM = 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA';
 const TOKEN_2022_PROGRAM = 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb';
@@ -102,17 +118,32 @@ const DEXES: Array<{ id: SwapDex; name: string; aliases: string[]; programIds?: 
     id: 'jupiter',
     name: 'Jupiter',
     aliases: ['jupiter', 'metis', 'juplend', 'jupiterrfq', 'jupiterz', 'orderengine'],
-    programIds: ['61DFfeTKM7trxYcPQCM78bJ794ddZprZpAwAnLiwTpYH'],
+    programIds: ['61DFfeTKM7trxYcPQCM78bJ794ddZprZpAwAnLiwTpYH', 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'],
   },
-  { id: 'pumpfun', name: 'Pump.fun', aliases: ['pumpfun', 'pumpswap', 'pumpamm', 'pumpdotfun'] },
-  { id: 'meteora', name: 'Meteora', aliases: ['meteora', 'dlmm', 'damm', 'dynamicbondingcurve'] },
-  { id: 'orca', name: 'Orca', aliases: ['orca', 'whirlpool'] },
+  { id: 'pumpfun', name: 'Pump.fun', aliases: ['pumpfun', 'pumpswap', 'pumpamm', 'pumpdotfun'],
+    programIds: [PUMP_FUN_PROGRAM, PUMP_AMM_PROGRAM] },
+  { id: 'meteora-dbc', name: 'Meteora DBC', aliases: ['meteoradbc', 'dynamicbondingcurve'],
+    programIds: [METEORA_DBC_PROGRAM] },
+  { id: 'meteora', name: 'Meteora', aliases: ['meteora', 'dlmm', 'damm'],
+    programIds: [METEORA_DAMM_V2_PROGRAM, METEORA_DAMM_V1_PROGRAM,
+      METEORA_DLMM_PROGRAM] },
+  { id: 'orca', name: 'Orca', aliases: ['orca', 'whirlpool'],
+    programIds: ['whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc'] },
   { id: 'titan', name: 'Titan', aliases: ['titan'] },
-  { id: 'raydium', name: 'Raydium', aliases: ['raydium'] },
-  { id: 'phoenix', name: 'Phoenix', aliases: ['phoenix', 'phoenixv1', 'phoenixflight'] },
-  { id: 'openbook', name: 'OpenBook', aliases: ['openbook', 'openbookv2'] },
+  { id: 'raydium-launchlab', name: 'Raydium LaunchLab', aliases: ['raydiumlaunchlab', 'raydiumlaunchpad'],
+    programIds: [RAYDIUM_LAUNCHLAB_PROGRAM] },
+  { id: 'raydium', name: 'Raydium', aliases: ['raydium'],
+    programIds: ['675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8',
+      'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C',
+      'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK',
+      'routeUGWgWzqBWFcrCfv8tritsqukccJPu3q5GPP3xS'] },
+  { id: 'phoenix', name: 'Phoenix', aliases: ['phoenix', 'phoenixv1', 'phoenixflight'],
+    programIds: [PHOENIX_PROGRAM, 'F1ightu9cujFYo34k9CabifLrJT8qzfDVM2Q7BqhJn2W'] },
+  { id: 'openbook', name: 'OpenBook', aliases: ['openbook', 'openbookv2'],
+    programIds: [OPENBOOK_V2_PROGRAM,
+      'srmqPvymJeFKQ4zGQed1GFppgkRHL9kaELCbyksJtPX'] },
   { id: 'manifest', name: 'Manifest', aliases: ['manifest'] },
-  { id: 'lifinity', name: 'Lifinity', aliases: ['lifinity'] },
+  { id: 'lifinity', name: 'Lifinity', aliases: ['lifinity'], programIds: [LIFINITY_V2_PROGRAM] },
   { id: 'saber', name: 'Saber', aliases: ['saber'] },
   { id: 'saros', name: 'Saros', aliases: ['saros'] },
   { id: 'aldrin', name: 'Aldrin', aliases: ['aldrin'] },
@@ -123,7 +154,7 @@ const DEXES: Array<{ id: SwapDex; name: string; aliases: string[]; programIds?: 
   { id: 'mercurial', name: 'Mercurial', aliases: ['mercurial'] },
   { id: 'obric', name: 'Obric', aliases: ['obric'] },
   { id: 'goosefx', name: 'GooseFX', aliases: ['goosefx', 'goose fx'] },
-  { id: 'dflow', name: 'DFlow', aliases: ['dflow'] },
+  { id: 'dflow', name: 'DFlow', aliases: ['dflow'], programIds: ['DF1ow4tspfHX9JwWJsAb9epbkA8hmpSEAtxXy1V27QBH'] },
   { id: 'okx', name: 'OKX DEX', aliases: ['okxdex', 'okxrouter', 'okx dex'] },
   {
     id: 'byreal',
@@ -134,7 +165,7 @@ const DEXES: Array<{ id: SwapDex; name: string; aliases: string[]; programIds?: 
   { id: 'humidifi', name: 'HumidiFi', aliases: ['humidifi'] },
   { id: 'tessera', name: 'Tessera', aliases: ['tessera'] },
   { id: 'goonfi', name: 'GoonFi', aliases: ['goonfi', 'goon fi'] },
-  { id: 'solfi', name: 'SolFi', aliases: ['solfi', 'sol fi'] },
+  { id: 'solfi', name: 'SolFi', aliases: ['solfi', 'sol fi'], programIds: [SOLFI_V2_PROGRAM] },
   { id: 'zerofi', name: 'ZeroFi', aliases: ['zerofi', 'zero fi'] },
   { id: 'bisonfi', name: 'BisonFi', aliases: ['bisonfi', 'bison fi'] },
   { id: 'heaven', name: 'Heaven', aliases: ['heaven'] },
@@ -199,8 +230,10 @@ const DEXES: Array<{ id: SwapDex; name: string; aliases: string[]; programIds?: 
 
 const LAUNCHPADS: Array<{ id: string; name: string; aliases: string[]; programIds?: string[] }> = [
   { id: 'pumpfun', name: 'Pump.fun', aliases: ['pumpfun', 'pumpdotfun'], programIds: [PUMP_FUN_PROGRAM] },
-  { id: 'raydium-launchlab', name: 'Raydium LaunchLab', aliases: ['raydiumlaunchlab', 'launchlab'] },
-  { id: 'meteora-dbc', name: 'Meteora DBC', aliases: ['meteoradbc', 'dynamicbondingcurve', 'meteoralaunch'] },
+  { id: 'raydium-launchlab', name: 'Raydium LaunchLab', aliases: ['raydiumlaunchlab', 'launchlab'],
+    programIds: [RAYDIUM_LAUNCHLAB_PROGRAM] },
+  { id: 'meteora-dbc', name: 'Meteora DBC', aliases: ['meteoradbc', 'dynamicbondingcurve', 'meteoralaunch'],
+    programIds: [METEORA_DBC_PROGRAM] },
   { id: 'jupiter-studio', name: 'Jupiter Studio', aliases: ['jupiterstudio', 'jupstudio'] },
   { id: 'moonit', name: 'Moonit', aliases: ['moonit'] },
   { id: 'boop', name: 'Boop.fun', aliases: ['boopfun', 'boop'] },
@@ -247,6 +280,8 @@ const YIELD_PROTOCOLS: Array<{ id: string; name: string; aliases: string[]; prog
     aliases: ['meteora dlmm', 'meteora_dlmm', 'lb clmm', 'lb_clmm'],
     programIds: ['LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo'],
   },
+  { id: 'meteora-damm-v2', name: 'Meteora DAMM v2', aliases: ['meteoradammv2', 'cpamm'],
+    programIds: [METEORA_DAMM_V2_PROGRAM] },
   { id: 'meteora-vault', name: 'Meteora Vaults', aliases: ['meteoravault', 'dynamicvault'] },
   { id: 'tulip', name: 'Tulip', aliases: ['tulip'] },
   { id: 'francium', name: 'Francium', aliases: ['francium'] },
@@ -303,6 +338,15 @@ function decodedValue(instruction: ParsedInstruction, ...keys: string[]) {
   return stringValue(entry?.[1]);
 }
 
+function instructionValue(instruction: ParsedInstruction, ...keys: string[]) {
+  const params = instruction.decoded?.args?.params;
+  const nested = params && typeof params === 'object' && !Array.isArray(params)
+    ? params as Record<string, unknown> : null;
+  return parsedValue(instruction.summary?.parsedData, ...keys)
+    ?? decodedValue(instruction, ...keys)
+    ?? parsedValue(nested, ...keys);
+}
+
 function launchpadFor(transaction: ParsedSolanaTransaction) {
   const programIds = new Set((transaction.instructions ?? []).map((instruction) => instruction.programId));
   const candidates = [
@@ -322,6 +366,10 @@ function launchpadFor(transaction: ParsedSolanaTransaction) {
 
 function isLaunchInstruction(instruction: ParsedInstruction) {
   const name = canonical(instruction.instructionName ?? instruction.summary?.type);
+  if (instruction.programId === RAYDIUM_LAUNCHLAB_PROGRAM &&
+    ['initialize', 'initializewithtoken2022'].includes(name)) return true;
+  if (instruction.programId === METEORA_DBC_PROGRAM &&
+    ['initializevirtualpoolwithspltoken', 'initializevirtualpoolwithtoken2022'].includes(name)) return true;
   return [
     'create',
     'createv2',
@@ -369,8 +417,12 @@ function launchActivity(
 
   const decodedName = instruction ? decodedValue(instruction, 'name', 'token_name', 'tokenName') : undefined;
   const decodedSymbol = instruction ? decodedValue(instruction, 'symbol', 'token_symbol', 'tokenSymbol') : undefined;
-  const name = decodedName ?? parsedValue(parsedData, 'name', 'token_name', 'tokenName');
-  const symbol = decodedSymbol ?? parsedValue(parsedData, 'symbol', 'token_symbol', 'tokenSymbol') ?? tokenSymbol(mint);
+  const baseMintParam = instruction?.programId === RAYDIUM_LAUNCHLAB_PROGRAM &&
+    instruction.decoded?.args?.base_mint_param && typeof instruction.decoded.args.base_mint_param === 'object'
+      ? instruction.decoded.args.base_mint_param as Record<string, unknown> : undefined;
+  const name = decodedName ?? parsedValue(baseMintParam, 'name') ?? parsedValue(parsedData, 'name', 'token_name', 'tokenName');
+  const symbol = decodedSymbol ?? parsedValue(baseMintParam, 'symbol')
+    ?? parsedValue(parsedData, 'symbol', 'token_symbol', 'tokenSymbol') ?? tokenSymbol(mint);
   const buyLink = buildTokenBuyLink(mint);
   return {
     ...base,
@@ -427,6 +479,8 @@ function swapDex(transaction: ParsedSolanaTransaction) {
 
 function matchingYieldProtocol(transaction: ParsedSolanaTransaction) {
   const programIds = new Set((transaction.instructions ?? []).map((instruction) => instruction.programId));
+  const byProgram = YIELD_PROTOCOLS.find((protocol) => protocol.programIds?.some((programId) => programIds.has(programId)));
+  if (byProgram) return byProgram;
   const candidates = [
     parsedValue(transaction.summary?.parsedData, 'protocol', 'source', 'platform'),
     transaction.summary?.description,
@@ -435,10 +489,8 @@ function matchingYieldProtocol(transaction: ParsedSolanaTransaction) {
       instruction.summary?.description,
     ])),
   ].map((value) => canonical(value));
-  return YIELD_PROTOCOLS.find((protocol) =>
-    protocol.programIds?.some((programId) => programIds.has(programId))
-    || candidates.some((candidate) => protocol.aliases.some((alias) => candidate.includes(canonical(alias)))),
-  );
+  return YIELD_PROTOCOLS.find((protocol) => candidates.some((candidate) =>
+    protocol.aliases.some((alias) => candidate.includes(canonical(alias)))));
 }
 
 function yieldActionName(value?: string | null): YieldAction | null {
@@ -550,7 +602,9 @@ function yieldActivity(
   if (!action) return null;
 
   const parsedLiquidityAssets = liquidityAssets(transaction);
-  const positionType = parsedLiquidityAssets.length ? 'liquidity' : 'yield';
+  const positionType = parsedLiquidityAssets.length || relevant.some((instruction) =>
+    ['addliquidity', 'removeliquidity', 'removeallliquidity'].includes(canonical(instruction.instructionName)))
+    ? 'liquidity' : 'yield';
   const wantedSign = action === 'deposit' ? -1 : 1;
   let assets = parsedLiquidityAssets.length
     ? parsedLiquidityAssets
@@ -580,6 +634,589 @@ function yieldActivity(
       yield: { action, positionType, protocol: protocol.id, protocolName: protocol.name, assets },
     },
   };
+}
+
+function meteoraDammV1Activity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  if (transaction.status === 'error' || transaction.transactionStatus === 'ERROR') return null;
+  const transfers = transaction.tokenTransfers ?? [];
+  const actions = (transaction.instructions ?? []).flatMap((instruction) => {
+    if (instruction.programId !== METEORA_DAMM_V1_PROGRAM) return [];
+    const name = canonical(instruction.instructionName);
+    const action = name === 'addbalanceliquidity' || name === 'addimbalanceliquidity' ? 'deposit'
+      : name === 'removebalanceliquidity' || name === 'removeliquiditysingleside' ? 'withdraw'
+        : name === 'claimfee' ? 'claim' : null;
+    if (!action || namedAccount(instruction, action === 'claim' ? 'owner' : 'user') !== watchedAddress) return [];
+    const pool = namedAccount(instruction, 'pool');
+    const lpMint = namedAccount(instruction, 'lp_mint');
+    const userLp = namedAccount(instruction, 'user_pool_lp');
+    const legs = [
+      { userToken: namedAccount(instruction, 'user_a_token'), vaultToken: namedAccount(instruction, 'a_token_vault') },
+      { userToken: namedAccount(instruction, 'user_b_token'), vaultToken: namedAccount(instruction, 'b_token_vault') },
+    ].filter((leg): leg is { userToken: string; vaultToken: string } => Boolean(leg.userToken && leg.vaultToken));
+    if (!pool || !legs.length) return [];
+    // A DAMM v1 LP token is fungible. Require its mint/burn for a liquidity
+    // action so a read-only pool account cannot make a swap look like a deposit.
+    if (action !== 'claim' && (!lpMint || !userLp || !transfers.some((transfer) =>
+      transfer.mint === lpMint &&
+      (action === 'deposit' ? transfer.toTokenAccount : transfer.fromTokenAccount) === userLp &&
+      (action === 'deposit' ? transfer.toUserAccount : transfer.fromUserAccount) === watchedAddress &&
+      (action === 'deposit' ? !transfer.fromUserAccount : !transfer.toUserAccount)))) return [];
+    return [{ action, pool, lpMint, legs }];
+  });
+  if (!actions.length) return null;
+  const kinds = new Set(actions.map((item) => item.action));
+  // Fees and liquidity share vault accounts. Without per-instruction transfer
+  // indexes, their amounts cannot safely be split in a combined transaction.
+  if (kinds.size !== 1) return null;
+  const action = actions[0].action;
+  const lpMints = new Set(actions.map((item) => item.lpMint).filter((mint): mint is string => Boolean(mint)));
+  const legKeys = new Set(actions.flatMap((item) => item.legs.map((leg) => `${leg.userToken}:${leg.vaultToken}`)));
+  const deltas = new Map<string, number>();
+  for (const transfer of transfers) {
+    if (!transfer.mint || lpMints.has(transfer.mint)) continue;
+    const userToken = action === 'deposit' ? transfer.fromTokenAccount : transfer.toTokenAccount;
+    const vaultToken = action === 'deposit' ? transfer.toTokenAccount : transfer.fromTokenAccount;
+    if (!userToken || !vaultToken || !legKeys.has(`${userToken}:${vaultToken}`)) continue;
+    if ((action === 'deposit' ? transfer.fromUserAccount : transfer.toUserAccount) !== watchedAddress) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (amount <= 0) continue;
+    deltas.set(transfer.mint, (deltas.get(transfer.mint) ?? 0) + amount);
+  }
+  const assets = [...deltas.entries()]
+    .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }))
+    .sort((left, right) => right.amount - left.amount).slice(0, 4);
+  if (!assets.length) return null;
+  const amountLabel = assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ');
+  if (action === 'claim') {
+    return { ...base, kind: 'claim', title: `Claimed LP fees · ${amountLabel}`,
+      detail: 'Meteora DAMM v1', source: 'Meteora DAMM v1', metadata: { ...base.metadata,
+        claim: { type: 'lp_fee', protocol: 'meteora-damm-v1', assets } } };
+  }
+  return { ...base, kind: 'yield', title: `${action === 'deposit' ? 'Added' : 'Removed'} liquidity ${amountLabel}`,
+    detail: 'Meteora DAMM v1', source: 'Meteora DAMM v1', metadata: {
+      ...withoutLpTokenCandidates(base.metadata, lpMints),
+      yield: { action, positionType: 'liquidity', protocol: 'meteora-damm-v1', protocolName: 'Meteora DAMM v1', assets },
+    } };
+}
+
+function meteoraDlmmActivity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  if (transaction.status === 'error' || transaction.transactionStatus === 'ERROR') return null;
+  const instructions = (transaction.instructions ?? []).filter((instruction) => instruction.programId === METEORA_DLMM_PROGRAM);
+  const actions = instructions.filter((instruction) => {
+    const name = canonical(instruction.instructionName);
+    return namedAccount(instruction, 'sender') === watchedAddress &&
+      (name.startsWith('addliquidity') || name.startsWith('removeliquidity') || name === 'removeallliquidity' ||
+        name === 'claimfee' || name === 'claimfee2');
+  });
+  if (!actions.length) return null;
+
+  const liquidity = actions.filter((instruction) => {
+    const name = canonical(instruction.instructionName);
+    return name.startsWith('addliquidity') || name.startsWith('removeliquidity') || name === 'removeallliquidity';
+  });
+  const deposits = liquidity.filter((instruction) => canonical(instruction.instructionName).startsWith('addliquidity'));
+  const withdrawals = liquidity.filter((instruction) => !canonical(instruction.instructionName).startsWith('addliquidity'));
+  // A rebalance can add and remove in one transaction; a single deposit or
+  // withdrawal card would be misleading. Leave it for a dedicated parser.
+  if (deposits.length && withdrawals.length) return null;
+
+  const claims = actions.filter((instruction) => ['claimfee', 'claimfee2'].includes(canonical(instruction.instructionName)));
+  const selected = liquidity.length ? liquidity : claims;
+  const action = deposits.length ? 'deposit' : withdrawals.length ? 'withdraw' : 'claim';
+  const eventName = action === 'deposit' ? 'addliquidity' : action === 'withdraw' ? 'removeliquidity' : 'claimfee';
+  const result = new Map<string, { mint: string; symbol: string; amount: number }>();
+  const positions = new Set<string>();
+  const seenEvents = new Set<string>();
+  for (const instruction of selected) {
+    const pair = namedAccount(instruction, 'lb_pair');
+    const position = namedAccount(instruction, 'position');
+    if (!pair || !position) continue;
+    positions.add(position);
+    const mints = [namedAccount(instruction, 'token_x_mint'), namedAccount(instruction, 'token_y_mint')];
+    const reserves = [namedAccount(instruction, 'reserve_x'), namedAccount(instruction, 'reserve_y')];
+    const events = instructions.filter((candidate) => {
+      if (canonical(candidate.instructionName) !== eventName) return false;
+      const args = candidate.decoded?.args;
+      return args?.lb_pair === pair && args.position === position &&
+        (args.from === watchedAddress || args.owner === watchedAddress);
+    });
+    // Parsed DLMM events report the exact principal or fee amount. Wallet
+    // balance deltas and vault transfers may also contain fees, rent, or swaps.
+    for (const event of events) {
+      const args = event.decoded?.args;
+      const amounts = action === 'claim' ? [args?.fee_x, args?.fee_y] : args?.amounts;
+      if (!Array.isArray(amounts) || amounts.length < 2) continue;
+      const key = `${eventName}:${pair}:${position}:${amounts.join(':')}`;
+      // Helius emits both ClaimFee and ClaimFee2 for one claim.
+      if (seenEvents.has(key)) continue;
+      seenEvents.add(key);
+      for (let index = 0; index < 2; index++) {
+        const mint = mints[index];
+        const reserve = reserves[index];
+        if (!mint || !reserve) continue;
+        const matchingTransfer = (transaction.tokenTransfers ?? []).find((transfer) =>
+          transfer.mint === mint &&
+          (action === 'deposit' ? transfer.toTokenAccount : transfer.fromTokenAccount) === reserve &&
+          (action === 'deposit' ? transfer.fromUserAccount : transfer.toUserAccount) === watchedAddress);
+        if (matchingTransfer?.decimals == null) continue;
+        const amount = displayAmount(stringValue(amounts[index]), matchingTransfer.decimals);
+        if (amount <= 0) continue;
+        const current = result.get(mint);
+        result.set(mint, { mint, symbol: tokenSymbol(mint), amount: (current?.amount ?? 0) + amount });
+      }
+    }
+  }
+  const assets = [...result.values()].sort((left, right) => right.amount - left.amount).slice(0, 4);
+  // Without decoded amounts, reporting a liquidity action based on all
+  // wallet transfers risks counting a bundled claim or unrelated swap twice.
+  if (!assets.length) return null;
+  if (action === 'claim') {
+    return { ...base, kind: 'claim', title: `Claimed LP fees · ${assets.slice(0, 2)
+      .map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ')}`,
+    detail: 'Meteora DLMM', source: 'Meteora DLMM', metadata: { ...base.metadata,
+      claim: { type: 'lp_fee', protocol: 'meteora-dlmm', assets } } };
+  }
+  const positionCount = positions.size || selected.length;
+  const claimedFees = claims.length > 0;
+  const verb = action === 'deposit' ? 'Added liquidity' : 'Removed liquidity';
+  return { ...base, kind: 'yield', title: `${verb} ${assets.map((asset) =>
+    formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ')}${positionCount > 1 ? ` · ${positionCount} positions` : ''}${claimedFees ? ' · claimed LP fees' : ''}`,
+  detail: 'Meteora DLMM', source: 'Meteora DLMM', metadata: { ...base.metadata,
+    yield: { action, positionType: 'liquidity', protocol: 'meteora-dlmm', protocolName: 'Meteora DLMM',
+      assets, positionCount, claimedFees } } };
+}
+
+function meteoraDammV2Activity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  const actions = (transaction.instructions ?? []).filter((instruction) => {
+    if (instruction.programId !== METEORA_DAMM_V2_PROGRAM) return false;
+    const owner = namedAccount(instruction, 'owner', 'position_nft_owner');
+    if (owner) return owner === watchedAddress;
+    const name = canonical(instruction.instructionName);
+    if (name === 'createposition' || name === 'closeposition') {
+      return namedAccount(instruction, 'signer') === watchedAddress;
+    }
+    // DAMM v2 permits delegated signers to manage another wallet's position.
+    // For liquidity and claims, only attribute an ownerless instruction when
+    // the watched wallet itself receives or sends an asset.
+    const deltas = mintBalanceDeltas(transaction, watchedAddress);
+    if (name === 'claimpositionfee' || name === 'claimreward') {
+      return [...deltas.values()].some((amount) => amount > 0);
+    }
+    return (name === 'addliquidity' || name === 'removeliquidity' || name === 'removeallliquidity')
+      && (transaction.tokenTransfers?.some((transfer) => transfer.fromUserAccount === watchedAddress || transfer.toUserAccount === watchedAddress)
+        || transaction.nativeTransfers?.some((transfer) => transfer.fromUserAccount === watchedAddress || transfer.toUserAccount === watchedAddress)
+        || transaction.accountData?.some((account) => account.tokenBalanceChanges?.some((change) => change.userAccount === watchedAddress))
+        || false);
+  });
+  const names = new Set(actions.map((instruction) => canonical(instruction.instructionName)));
+  const liquidityAction = actions.find((instruction) => ['addliquidity', 'removeliquidity', 'removeallliquidity'].includes(canonical(instruction.instructionName)));
+  if (liquidityAction) {
+    const action = canonical(liquidityAction.instructionName) === 'addliquidity' ? 'deposit' : 'withdraw';
+    const sameDirection = actions.filter((instruction) => {
+      const name = canonical(instruction.instructionName);
+      return action === 'deposit' ? name === 'addliquidity' : name === 'removeliquidity' || name === 'removeallliquidity';
+    });
+    const positions = new Set(sameDirection.map((instruction) => namedAccount(instruction, 'position')).filter(Boolean));
+    const positionCount = positions.size || sameDirection.length;
+    const claimedFees = names.has('claimpositionfee');
+    const claimedRewards = names.has('claimreward');
+    const positionNfts = new Set(actions.map((instruction) => namedAccount(instruction, 'position_nft_mint', 'position_mint')).filter(Boolean));
+    const summaryMints = liquidityAssets(transaction).map((asset) => asset.mint);
+    const instructionMints = sameDirection.flatMap((instruction) => [
+      namedAccount(instruction, 'token_a_mint', 'token_x_mint'),
+      namedAccount(instruction, 'token_b_mint', 'token_y_mint'),
+    ].filter((mint): mint is string => Boolean(mint)));
+    const poolMints = new Set([
+      ...summaryMints,
+      ...instructionMints,
+    ]);
+    // Helius may summarize only the first position in a multi-position transaction.
+    // Include wallet-side pool transfers as well, but never treat a position NFT
+    // mint/burn as a liquidity token.
+    for (const transfer of transaction.tokenTransfers ?? []) {
+      if (!transfer.mint || positionNfts.has(transfer.mint)) continue;
+      const touchesWallet = action === 'deposit'
+        ? transfer.fromUserAccount === watchedAddress
+        : transfer.toUserAccount === watchedAddress;
+      if (!touchesWallet) continue;
+      // When decoded pool mints are available, an unrelated swap in the same
+      // transaction must not be displayed as part of this liquidity action.
+      if (instructionMints.length && !poolMints.has(transfer.mint)) continue;
+      const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+      if (transfer.decimals === 0 && amount === 1 && !poolMints.has(transfer.mint)) continue;
+      poolMints.add(transfer.mint);
+    }
+    const wantedSign = action === 'deposit' ? -1 : 1;
+    const transferDeltas = new Map<string, number>();
+    for (const transfer of transaction.tokenTransfers ?? []) {
+      if (!transfer.mint || !poolMints.has(transfer.mint) || positionNfts.has(transfer.mint)) continue;
+      const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+      const direction = Number(transfer.toUserAccount === watchedAddress) - Number(transfer.fromUserAccount === watchedAddress);
+      if (direction) transferDeltas.set(transfer.mint, (transferDeltas.get(transfer.mint) ?? 0) + direction * amount);
+    }
+    // Closing a position also refunds rent. The wallet's native SOL delta is
+    // therefore not the SOL withdrawn from the liquidity pool; token transfers
+    // isolate the pool legs and any fee claims in this transaction.
+    const deltas = transferDeltas.size ? transferDeltas : mintBalanceDeltas(transaction, watchedAddress);
+    let assets = [...deltas.entries()]
+      .filter(([mint, amount]) => poolMints.has(mint) && !positionNfts.has(mint) && Math.sign(amount) === wantedSign)
+      .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount: Math.abs(amount) }))
+      .sort((left, right) => right.amount - left.amount);
+    if (!assets.length && positionCount === 1) {
+      const yieldEvent = yieldActivity(transaction, watchedAddress, base);
+      if (yieldEvent?.metadata.yield && (yieldEvent.metadata.yield as { protocol?: string }).protocol === 'meteora-damm-v2') return yieldEvent;
+    }
+    assets = assets.slice(0, 4);
+    const verb = action === 'deposit' ? 'Added liquidity' : 'Removed liquidity';
+    const amountLabel = assets.length ? ` ${assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ')}` : '';
+    const positionLabel = positionCount > 1 ? ` · ${positionCount} positions` : '';
+    const claimsLabel = claimedFees ? ' · claimed LP fees' : claimedRewards ? ' · claimed rewards' : '';
+    return { ...base, kind: 'yield', title: `${verb}${amountLabel}${positionLabel}${claimsLabel}`,
+      detail: 'Meteora DAMM v2', source: 'Meteora DAMM v2', metadata: { ...base.metadata,
+        yield: { action, positionType: 'liquidity', protocol: 'meteora-damm-v2', protocolName: 'Meteora DAMM v2',
+          assets, positionCount, claimedFees, claimedRewards } } };
+  }
+  const claim = actions.find((instruction) => ['claimpositionfee', 'claimreward'].includes(canonical(instruction.instructionName)));
+  if (claim) {
+    const isReward = canonical(claim.instructionName) === 'claimreward';
+    const assets = [...mintBalanceDeltas(transaction, watchedAddress).entries()]
+      .filter(([, amount]) => amount > 0)
+      .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }));
+    const title = `Claimed ${isReward ? 'rewards' : 'LP fees'}${assets.length
+      ? ` · ${assets.slice(0, 2).map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ')}` : ''}`;
+    return { ...base, kind: 'claim', title, detail: 'Meteora DAMM v2', source: 'Meteora DAMM v2',
+      metadata: { ...base.metadata, claim: { type: isReward ? 'reward' : 'lp_fee', protocol: 'meteora-damm-v2', assets } } };
+  }
+  if (names.has('createposition') || names.has('closeposition')) {
+    return { ...base, kind: 'yield', title: names.has('createposition') ? 'Created LP position' : 'Closed LP position',
+      detail: 'Meteora DAMM v2', source: 'Meteora DAMM v2' };
+  }
+  return null;
+}
+
+function orcaWhirlpoolActivity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  const instructions = (transaction.instructions ?? []).filter((instruction) =>
+    instruction.programId === ORCA_WHIRLPOOLS_PROGRAM);
+  const liquidity = instructions.filter((instruction) =>
+    /^(?:increase|decrease)liquidity(?:v2)?$/.test(canonical(instruction.instructionName))
+    && namedAccount(instruction, 'position_authority') === watchedAddress);
+  const first = liquidity[0];
+  const action = first && canonical(first.instructionName).startsWith('increase') ? 'deposit' : 'withdraw';
+  const sameDirection = liquidity.filter((instruction) => canonical(instruction.instructionName)
+    .startsWith(action === 'deposit' ? 'increase' : 'decrease'));
+  const claims = instructions.filter((instruction) => /^(?:collectfees|collectreward)(?:v2)?$/.test(canonical(instruction.instructionName))
+    && namedAccount(instruction, 'position_authority') === watchedAddress);
+  if (!first && !claims.length) return null;
+
+  const relevant = sameDirection.length ? sameDirection : claims;
+  const positionMints = new Set(instructions.map((instruction) => namedAccount(instruction, 'position_mint')).filter(Boolean));
+  const poolMints = new Set(relevant.flatMap((instruction) => [
+    namedAccount(instruction, 'token_mint_a', 'token_a_mint'),
+    namedAccount(instruction, 'token_mint_b', 'token_b_mint', 'reward_mint'),
+  ].filter((mint): mint is string => Boolean(mint))));
+  const summaryMints = liquidityAssets(transaction).map((asset) => asset.mint);
+  for (const mint of summaryMints) poolMints.add(mint);
+  const transferDeltas = new Map<string, number>();
+  for (const transfer of transaction.tokenTransfers ?? []) {
+    if (!transfer.mint || positionMints.has(transfer.mint)) continue;
+    if (poolMints.size && !poolMints.has(transfer.mint)) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    if (transfer.decimals === 0 && amount === 1 && !poolMints.has(transfer.mint)) continue;
+    const direction = Number(transfer.toUserAccount === watchedAddress) - Number(transfer.fromUserAccount === watchedAddress);
+    if (direction) transferDeltas.set(transfer.mint, (transferDeltas.get(transfer.mint) ?? 0) + direction * amount);
+  }
+  const wantedSign = first && action === 'deposit' ? -1 : 1;
+  let assets = [...transferDeltas.entries()]
+    .filter(([, amount]) => Math.sign(amount) === wantedSign)
+    .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount: Math.abs(amount) }))
+    .sort((left, right) => right.amount - left.amount)
+    .slice(0, 4);
+  if (!assets.length) {
+    const tokenDeltas = new Map<string, number>();
+    for (const account of transaction.accountData ?? []) {
+      for (const change of account.tokenBalanceChanges ?? []) {
+        if (change.userAccount !== watchedAddress || !change.mint || positionMints.has(change.mint)) continue;
+        if (poolMints.size && !poolMints.has(change.mint)) continue;
+        const raw = typeof change.rawTokenAmount === 'object' ? change.rawTokenAmount.tokenAmount : change.rawTokenAmount;
+        const decimals = typeof change.rawTokenAmount === 'object'
+          ? change.rawTokenAmount.decimals ?? change.decimals ?? 0 : change.decimals ?? 0;
+        const amount = displayAmount(raw, decimals);
+        if (Number.isFinite(amount)) tokenDeltas.set(change.mint, (tokenDeltas.get(change.mint) ?? 0) + amount);
+      }
+    }
+    assets = [...tokenDeltas.entries()].filter(([, amount]) => Math.sign(amount) === wantedSign)
+      .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount: Math.abs(amount) }))
+      .sort((left, right) => right.amount - left.amount).slice(0, 4);
+  }
+  // Do not use the summary alone as evidence of this wallet's deposit or
+  // withdrawal: a delegated position authority may move someone else's funds.
+  if (!assets.length) return null;
+
+  const positions = new Set(sameDirection.map((instruction) => namedAccount(instruction, 'position')).filter(Boolean));
+  const positionCount = positions.size || sameDirection.length;
+  const claimedFees = claims.some((instruction) => canonical(instruction.instructionName).startsWith('collectfees'));
+  const claimedRewards = claims.some((instruction) => canonical(instruction.instructionName).startsWith('collectreward'));
+  const amountLabel = assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ');
+  if (!first) {
+    const isReward = claimedRewards && !claimedFees;
+    return { ...base, kind: 'claim', title: `Claimed ${isReward ? 'rewards' : 'LP fees'} · ${amountLabel}`,
+      detail: 'Orca Whirlpools', source: 'Orca Whirlpools', metadata: { ...base.metadata,
+        claim: { type: isReward ? 'reward' : 'lp_fee', protocol: 'orca-whirlpools', assets } } };
+  }
+  const verb = action === 'deposit' ? 'Added' : 'Removed';
+  return { ...base, kind: 'yield', title: `${verb} liquidity ${amountLabel}${positionCount > 1 ? ` · ${positionCount} positions` : ''}${claimedFees ? ' · claimed LP fees' : claimedRewards ? ' · claimed rewards' : ''}`,
+    detail: 'Orca Whirlpools', source: 'Orca Whirlpools', metadata: { ...base.metadata,
+      yield: { action, positionType: 'liquidity', protocol: 'orca-whirlpools', protocolName: 'Orca Whirlpools',
+        assets, positionCount, claimedFees, claimedRewards } } };
+}
+
+function raydiumClmmActivity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  const actions = (transaction.instructions ?? []).filter((instruction) => {
+    if (instruction.programId !== RAYDIUM_CLMM_PROGRAM) return false;
+    if (namedAccount(instruction, 'nft_owner') !== watchedAddress) return false;
+    return /^(?:increase|decrease)liquidity(?:v2)?$/.test(canonical(instruction.instructionName))
+      || /^openposition(?:v2|withtoken22nft)?$/.test(canonical(instruction.instructionName));
+  });
+  const first = actions[0];
+  if (!first) return null;
+  const action = canonical(first.instructionName).startsWith('decrease') ? 'withdraw' : 'deposit';
+  const relevant = actions.filter((instruction) => action === 'withdraw'
+    ? canonical(instruction.instructionName).startsWith('decrease')
+    : canonical(instruction.instructionName).startsWith('increase') || canonical(instruction.instructionName).startsWith('openposition'));
+  const poolStates = new Set(relevant.map((instruction) => namedAccount(instruction, 'pool_state')).filter(Boolean));
+  const poolMints = new Set(relevant.flatMap((instruction) => [
+    namedAccount(instruction, 'vault_0_mint', 'token_mint_0'),
+    namedAccount(instruction, 'vault_1_mint', 'token_mint_1'),
+  ].filter((mint): mint is string => Boolean(mint))));
+  const positionNfts = new Set((transaction.instructions ?? []).filter((instruction) =>
+    instruction.programId === RAYDIUM_CLMM_PROGRAM).map((instruction) =>
+    namedAccount(instruction, 'nft_mint', 'position_nft_mint')).filter(Boolean));
+  const deltas = new Map<string, number>();
+  for (const transfer of transaction.tokenTransfers ?? []) {
+    if (!transfer.mint || positionNfts.has(transfer.mint)) continue;
+    const walletIsSource = transfer.fromUserAccount === watchedAddress;
+    const walletIsDestination = transfer.toUserAccount === watchedAddress;
+    if (action === 'deposit' ? !walletIsSource : !walletIsDestination) continue;
+    // The pool owner is authoritative even for reward mints not listed among
+    // the two vault mints. It also excludes a separate swap in the same tx.
+    if (poolStates.size) {
+      const counterparty = action === 'deposit' ? transfer.toUserAccount : transfer.fromUserAccount;
+      if (!counterparty || !poolStates.has(counterparty)) continue;
+    } else if (poolMints.size && !poolMints.has(transfer.mint)) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    deltas.set(transfer.mint, (deltas.get(transfer.mint) ?? 0) + amount);
+  }
+  const assets = [...deltas.entries()]
+    .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }))
+    .sort((left, right) => right.amount - left.amount).slice(0, 4);
+  if (!assets.length) return null;
+  const positions = new Set(relevant.map((instruction) => namedAccount(instruction, 'personal_position')).filter(Boolean));
+  const positionCount = positions.size || relevant.length;
+  const amountLabel = assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ');
+  const feeOnly = action === 'withdraw' && relevant.every((instruction) => instructionValue(instruction, 'liquidity') === '0');
+  if (feeOnly) {
+    const claimLabel = assets.length === 1 ? ` · ${amountLabel}` : ` · ${assets.length} tokens`;
+    return { ...base, kind: 'claim', title: `Claimed CLMM fees/rewards${claimLabel}${positionCount > 1 ? ` · ${positionCount} positions` : ''}`,
+      detail: 'Raydium CLMM', source: 'Raydium CLMM', metadata: { ...base.metadata,
+        claim: { type: 'fee_reward', protocol: 'raydium-clmm', assets, positionCount } } };
+  }
+  const verb = action === 'deposit' ? 'Added' : 'Removed';
+  return { ...base, kind: 'yield', title: `${verb} liquidity ${amountLabel}${positionCount > 1 ? ` · ${positionCount} positions` : ''}`,
+    detail: 'Raydium CLMM', source: 'Raydium CLMM', metadata: { ...base.metadata,
+      yield: { action, positionType: 'liquidity', protocol: 'raydium-clmm', protocolName: 'Raydium CLMM',
+        assets, positionCount } } };
+}
+
+function withoutLpTokenCandidates(metadata: Record<string, unknown>, lpMints: ReadonlySet<string | undefined>) {
+  const candidates = metadata.tokenCandidates;
+  if (!Array.isArray(candidates)) return metadata;
+  return { ...metadata, tokenCandidates: candidates.filter((candidate) =>
+    !candidate || typeof candidate !== 'object' || !lpMints.has((candidate as { mint?: string }).mint ?? '')) };
+}
+
+function raydiumCpmmActivity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  const actions = (transaction.instructions ?? []).filter((instruction) =>
+    instruction.programId === RAYDIUM_CPMM_PROGRAM &&
+    namedAccount(instruction, 'owner') === watchedAddress &&
+    ['deposit', 'withdraw'].includes(canonical(instruction.instructionName)));
+  if (!actions.length) return null;
+  const action = canonical(actions[0].instructionName) === 'withdraw' ? 'withdraw' : 'deposit';
+  const relevant = actions.filter((instruction) => canonical(instruction.instructionName) === action);
+  const underlyingMints = new Set(relevant.flatMap((instruction) => [
+    namedAccount(instruction, 'vault_0_mint'), namedAccount(instruction, 'vault_1_mint'),
+  ].filter((mint): mint is string => Boolean(mint))));
+  const lpMints = new Set(relevant.map((instruction) => namedAccount(instruction, 'lp_mint')).filter(Boolean));
+  const vaults = new Set(relevant.flatMap((instruction) => [
+    namedAccount(instruction, 'token_0_vault'), namedAccount(instruction, 'token_1_vault'),
+  ].filter((vault): vault is string => Boolean(vault))));
+  const authorities = new Set(relevant.map((instruction) => namedAccount(instruction, 'authority')).filter(Boolean));
+  if (!underlyingMints.size || (!vaults.size && !authorities.size)) return null;
+
+  const deltas = new Map<string, number>();
+  for (const transfer of transaction.tokenTransfers ?? []) {
+    if (!transfer.mint || !underlyingMints.has(transfer.mint) || lpMints.has(transfer.mint)) continue;
+    const fromWallet = transfer.fromUserAccount === watchedAddress;
+    const toWallet = transfer.toUserAccount === watchedAddress;
+    if (action === 'deposit' ? !fromWallet : !toWallet) continue;
+    // CPMM token vaults are owned by the shared authority PDA, not pool_state.
+    // Match the vault account when available; otherwise use its owner. This
+    // excludes the LP mint/burn, SOL rent and unrelated transfers in the tx.
+    const counterpartyVault = action === 'deposit' ? transfer.toTokenAccount : transfer.fromTokenAccount;
+    const counterpartyOwner = action === 'deposit' ? transfer.toUserAccount : transfer.fromUserAccount;
+    if (counterpartyVault && vaults.size) {
+      if (!vaults.has(counterpartyVault)) continue;
+    } else if (!counterpartyOwner || !authorities.has(counterpartyOwner)) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    deltas.set(transfer.mint, (deltas.get(transfer.mint) ?? 0) + amount);
+  }
+  const assets = [...deltas.entries()]
+    .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }))
+    .sort((left, right) => right.amount - left.amount).slice(0, 4);
+  if (!assets.length) return null;
+  const amountLabel = assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ');
+  const verb = action === 'deposit' ? 'Added' : 'Removed';
+  return { ...base, kind: 'yield', title: `${verb} liquidity ${amountLabel}`,
+    detail: 'Raydium CPMM', source: 'Raydium CPMM', metadata: { ...withoutLpTokenCandidates(base.metadata, lpMints),
+      yield: { action, positionType: 'liquidity', protocol: 'raydium-cpmm', protocolName: 'Raydium CPMM', assets } } };
+}
+
+function raydiumAmmV4Action(instruction: ParsedInstruction): 'deposit' | 'withdraw' | null {
+  if (instruction.programId !== RAYDIUM_AMM_V4_PROGRAM) return null;
+  const name = canonical(instruction.instructionName);
+  if (name === 'deposit' || name === 'withdraw') return name;
+  if (!instruction.rawData) return null;
+  try {
+    // Helius currently leaves AMM v4 names undecoded, but preserves the
+    // program's one-byte discriminator in the base58 instruction data.
+    const tag = getBase58Encoder().encode(instruction.rawData)[0];
+    return tag === 3 ? 'deposit' : tag === 4 ? 'withdraw' : null;
+  } catch {
+    return null;
+  }
+}
+
+function raydiumAmmV4Activity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  const transfers = transaction.tokenTransfers ?? [];
+  const actions = (transaction.instructions ?? []).flatMap((instruction) => {
+    const action = raydiumAmmV4Action(instruction);
+    const accounts = instruction.rawAccounts ?? [];
+    // AMM v4 Deposit and Withdraw share these fixed account indices. In
+    // particular, index 5 is the fungible LP mint; 6 and 7 are pool vaults.
+    if (!action || accounts.length < 13 || !accounts.includes(watchedAddress)) return [];
+    const lpMint = accounts[5];
+    const vaults = new Set([accounts[6], accounts[7]]);
+    if (!lpMint || vaults.size !== 2) return [];
+    const lpMoved = transfers.some((transfer) => transfer.mint === lpMint &&
+      (action === 'deposit' ? transfer.toUserAccount : transfer.fromUserAccount) === watchedAddress &&
+      (action === 'deposit' ? !transfer.fromUserAccount : !transfer.toUserAccount));
+    return lpMoved ? [{ action, lpMint, vaults }] : [];
+  });
+  if (!actions.length) return null;
+  const action = actions[0].action;
+  const relevant = actions.filter((item) => item.action === action);
+  const vaults = new Set(relevant.flatMap((item) => [...item.vaults]));
+  const lpMints = new Set(relevant.map((item) => item.lpMint));
+  const deltas = new Map<string, number>();
+  for (const transfer of transfers) {
+    if (!transfer.mint || lpMints.has(transfer.mint)) continue;
+    const walletSide = action === 'deposit' ? transfer.fromUserAccount : transfer.toUserAccount;
+    const vaultSide = action === 'deposit' ? transfer.toTokenAccount : transfer.fromTokenAccount;
+    if (walletSide !== watchedAddress || !vaultSide || !vaults.has(vaultSide)) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    deltas.set(transfer.mint, (deltas.get(transfer.mint) ?? 0) + amount);
+  }
+  const assets = [...deltas.entries()]
+    .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }))
+    .sort((left, right) => right.amount - left.amount).slice(0, 4);
+  if (!assets.length) return null;
+  const amountLabel = assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ');
+  const verb = action === 'deposit' ? 'Added' : 'Removed';
+  return { ...base, kind: 'yield', title: `${verb} liquidity ${amountLabel}`,
+    detail: 'Raydium AMM v4', source: 'Raydium AMM v4', metadata: { ...withoutLpTokenCandidates(base.metadata, lpMints),
+      yield: { action, positionType: 'liquidity', protocol: 'raydium-amm-v4', protocolName: 'Raydium AMM v4', assets } } };
+}
+
+function pumpSwapLiquidityActivity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  const transfers = transaction.tokenTransfers ?? [];
+  const actions = (transaction.instructions ?? []).flatMap((instruction) => {
+    if (instruction.programId !== PUMP_AMM_PROGRAM || namedAccount(instruction, 'user') !== watchedAddress) return [];
+    const name = canonical(instruction.instructionName);
+    const action = name === 'deposit' ? 'deposit' : name === 'withdraw' ? 'withdraw' : null;
+    if (!action) return [];
+    const lpMint = namedAccount(instruction, 'lp_mint');
+    const baseMint = namedAccount(instruction, 'base_mint');
+    const quoteMint = namedAccount(instruction, 'quote_mint');
+    const baseVault = namedAccount(instruction, 'pool_base_token_account');
+    const quoteVault = namedAccount(instruction, 'pool_quote_token_account');
+    if (!lpMint || !baseMint || !quoteMint || !baseVault || !quoteVault) return [];
+    const lpMoved = transfers.some((transfer) => transfer.mint === lpMint &&
+      (action === 'deposit' ? transfer.toUserAccount : transfer.fromUserAccount) === watchedAddress &&
+      (action === 'deposit' ? !transfer.fromUserAccount : !transfer.toUserAccount));
+    return lpMoved ? [{ action, lpMint, legs: [
+      { mint: baseMint, vault: baseVault }, { mint: quoteMint, vault: quoteVault },
+    ] }] : [];
+  });
+  if (!actions.length) return null;
+  const action = actions[0].action;
+  const relevant = actions.filter((item) => item.action === action);
+  const lpMints = new Set(relevant.map((item) => item.lpMint));
+  const vaultMints = new Map(relevant.flatMap((item) => item.legs.map((leg) => [leg.vault, leg.mint] as const)));
+  const deltas = new Map<string, number>();
+  for (const transfer of transfers) {
+    if (!transfer.mint || lpMints.has(transfer.mint)) continue;
+    const walletSide = action === 'deposit' ? transfer.fromUserAccount : transfer.toUserAccount;
+    const vaultSide = action === 'deposit' ? transfer.toTokenAccount : transfer.fromTokenAccount;
+    if (walletSide !== watchedAddress || !vaultSide || vaultMints.get(vaultSide) !== transfer.mint) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (!Number.isFinite(amount) || amount <= 0) continue;
+    deltas.set(transfer.mint, (deltas.get(transfer.mint) ?? 0) + amount);
+  }
+  const assets = [...deltas.entries()]
+    .map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }))
+    .sort((left, right) => right.amount - left.amount).slice(0, 4);
+  if (!assets.length) return null;
+  const amountLabel = assets.map((asset) => formatAmount(asset.amount, asset.symbol).slice(1)).join(' + ');
+  const verb = action === 'deposit' ? 'Added' : 'Removed';
+  return { ...base, kind: 'yield', title: `${verb} liquidity ${amountLabel}`,
+    detail: 'PumpSwap', source: 'PumpSwap', metadata: { ...withoutLpTokenCandidates(base.metadata, lpMints),
+      yield: { action, positionType: 'liquidity', protocol: 'pumpswap', protocolName: 'PumpSwap', assets } } };
 }
 
 function decimalsForMint(transaction: ParsedSolanaTransaction, mint: string) {
@@ -656,7 +1293,10 @@ function swapStep(transaction: ParsedSolanaTransaction, data: Record<string, unk
   if (!inputAmount || !outputAmount) return null;
   const rawProtocol = parsedValue(data, 'amm_program_name', 'protocol', 'source', 'platform', 'dex') ?? fallbackProtocol ?? 'DEX';
   const normalized = canonical(rawProtocol);
-  const known = DEXES.find((dex) => dex.aliases.some((alias) => normalized.includes(canonical(alias))));
+  const ammProgramId = parsedValue(data, 'amm_program_id', 'ammProgramId');
+  // A router name is only a fallback; the AMM program identifies the actual hop.
+  const known = (ammProgramId ? DEXES.find((dex) => dex.programIds?.includes(ammProgramId)) : undefined)
+    ?? DEXES.find((dex) => dex.aliases.some((alias) => normalized.includes(canonical(alias))));
   return {
     dex: known?.id ?? normalized,
     dexName: known?.name ?? rawProtocol.replace(/[_-]+/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()),
@@ -730,7 +1370,8 @@ function swapActivity(
   const isTradeInstruction = transaction.instructions?.some((instruction) =>
     ['swap', 'trade', 'exchange', 'route', 'fill'].some((verb) =>
       canonical(instruction.instructionName).includes(verb),
-    )) ?? false;
+    ) || (instruction.programId === RAYDIUM_LAUNCHLAB_PROGRAM &&
+      ['buyexactin', 'buyexactout', 'sellexactin', 'sellexactout'].includes(canonical(instruction.instructionName)))) ?? false;
   const isTrade = Boolean(tradeSummary) || isTradeInstruction;
   if (!isTrade) return null;
 
@@ -790,6 +1431,48 @@ function swapActivity(
 function namedAccount(instruction: ParsedInstruction, ...names: string[]) {
   const wanted = new Set(names.map(canonical));
   return instruction.decoded?.accounts?.find((account) => wanted.has(canonical(account.name)))?.pubkey;
+}
+
+/** DBC claims can be summarized as transfers or account creation, even when someone else pays the fee. */
+function meteoraDbcCreatorFeeClaimActivity(
+  transaction: ParsedSolanaTransaction,
+  watchedAddress: string,
+  base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
+): NormalizedActivity | null {
+  if (transaction.status === 'error' || transaction.transactionStatus === 'ERROR') return null;
+  const claims = (transaction.instructions ?? []).filter((instruction) =>
+    instruction.programId === METEORA_DBC_PROGRAM &&
+    ['claimcreatortradingfee', 'claimcreatortradingfee2'].includes(canonical(instruction.instructionName)) &&
+    namedAccount(instruction, 'creator') === watchedAddress,
+  );
+  if (!claims.length) return null;
+
+  // Count the actual payouts, not event/request amounts: Token-2022 transfer fees
+  // can make the received amount smaller. Matching the vault and recipient keeps
+  // unrelated transfers in the same transaction out of the claim.
+  const payouts = new Map<string, number>();
+  for (const transfer of transaction.tokenTransfers ?? []) {
+    if (transfer.toUserAccount !== watchedAddress || !transfer.mint) continue;
+    const fromClaimVault = claims.some((claim) =>
+      (transfer.fromTokenAccount === namedAccount(claim, 'base_vault') &&
+        transfer.mint === namedAccount(claim, 'base_mint')) ||
+      (transfer.fromTokenAccount === namedAccount(claim, 'quote_vault') &&
+        transfer.mint === namedAccount(claim, 'quote_mint')),
+    );
+    if (!fromClaimVault) continue;
+    const amount = displayAmount(transfer.rawTokenAmount, transfer.decimals);
+    if (amount > 0) payouts.set(transfer.mint, (payouts.get(transfer.mint) ?? 0) + amount);
+  }
+  if (!payouts.size) return null;
+
+  const assets = [...payouts].map(([mint, amount]) => ({ mint, symbol: tokenSymbol(mint), amount }));
+  const amountSol = payouts.get(SOL_MINT);
+  const title = assets.length === 1
+    ? `Claimed ${new Intl.NumberFormat('en-US', { maximumFractionDigits: 9 }).format(assets[0].amount)} ${assets[0].symbol} in creator fees`
+    : 'Claimed creator fees';
+  return { ...base, kind: 'claim', title, detail: 'Meteora DBC', source: 'Meteora DBC',
+    metadata: { ...base.metadata, claim: { type: 'creator_fee', protocol: 'meteora-dbc',
+      venues: ['Meteora DBC'], assets, ...(amountSol ? { amountSol } : {}) } } };
 }
 
 /** Creator-fee claims are frequently summarized as a plain transfer by Helius. */
@@ -859,8 +1542,42 @@ function marketplaceNftActivity(
   watchedAddress: string,
   base: Omit<NormalizedActivity, 'kind' | 'title' | 'detail'>,
 ): NormalizedActivity | null {
+  if (transaction.status === 'error' || transaction.transactionStatus === 'ERROR') return null;
   const topLevel = (transaction.instructions ?? []).filter(instruction => instruction.innerInstructionIndex == null);
   for (const instruction of topLevel) {
+    if (instruction.programId === MAGIC_EDEN_MMM_PROGRAM) {
+      if (canonical(instruction.instructionName) !== 'solmip1fulfillsell') continue;
+      const buyer = namedAccount(instruction, 'payer');
+      const seller = namedAccount(instruction, 'owner');
+      const mint = namedAccount(instruction, 'asset_mint');
+      if (!buyer || !seller || !mint) continue;
+
+      const role = buyer === watchedAddress ? 'buyer' : seller === watchedAddress ? 'seller' : null;
+      const nft = { marketplace: 'magic-eden', marketplaceName: 'Magic Eden', mint };
+      if (role) return { ...base, kind: 'nft', title: role === 'buyer' ? 'Bought NFT' : 'Sold NFT',
+        detail: 'Magic Eden', source: 'Magic Eden',
+        metadata: { ...base.metadata, nft: { ...nft, action: 'sale', actor: role } } };
+
+      // MMM pays creators through the instruction's remaining accounts. Only
+      // recognize direct SOL payments inside this fill, not referrals or rent.
+      const accounts = instruction.decoded?.accounts?.filter(account => account.pubkey === watchedAddress) ?? [];
+      if (!accounts.length || !accounts.every(account => /^remainingaccount\d+$/.test(canonical(account.name)))) continue;
+      if (instruction.instructionIndex == null) continue;
+      let royaltyLamports = 0;
+      for (const payment of transaction.instructions ?? []) {
+        if (payment.programId !== SYSTEM_PROGRAM || canonical(payment.instructionName) !== 'transfer'
+          || payment.instructionIndex !== instruction.instructionIndex || payment.innerInstructionIndex == null
+          || payment.stackHeight !== 2 || namedAccount(payment, 'funding_account') !== buyer
+          || namedAccount(payment, 'recipient_account') !== watchedAddress) continue;
+        const lamports = Number(decodedValue(payment, 'lamports'));
+        if (Number.isSafeInteger(lamports) && lamports > 0) royaltyLamports += lamports;
+      }
+      if (!Number.isSafeInteger(royaltyLamports) || royaltyLamports <= 0) continue;
+      return { ...base, kind: 'nft', title: 'Received NFT royalties', detail: 'Magic Eden', source: 'Magic Eden',
+        metadata: { ...base.metadata, nft: { ...nft, action: 'royalty', actor: 'royalty-recipient',
+          royaltySol: royaltyLamports / 1e9 } } };
+    }
+
     const venue = instruction.programId === MAGIC_EDEN_M2_PROGRAM ? { id: 'magic-eden', name: 'Magic Eden' }
       : instruction.programId === TENSOR_MARKETPLACE_PROGRAM ? { id: 'tensor', name: 'Tensor' } : null;
     if (!venue) continue;
@@ -1185,6 +1902,33 @@ export const solanaAdapter: ChainAdapter<ParsedSolanaTransaction> = {
 
     const launch = launchActivity(transaction, watchedAddress, base);
     if (launch) return [launch];
+
+    const dlmm = meteoraDlmmActivity(transaction, watchedAddress, base);
+    if (dlmm) return [dlmm];
+
+    const dammV1 = meteoraDammV1Activity(transaction, watchedAddress, base);
+    if (dammV1) return [dammV1];
+
+    const dammV2 = meteoraDammV2Activity(transaction, watchedAddress, base);
+    if (dammV2) return [dammV2];
+
+    const whirlpool = orcaWhirlpoolActivity(transaction, watchedAddress, base);
+    if (whirlpool) return [whirlpool];
+
+    const raydiumClmm = raydiumClmmActivity(transaction, watchedAddress, base);
+    if (raydiumClmm) return [raydiumClmm];
+
+    const raydiumCpmm = raydiumCpmmActivity(transaction, watchedAddress, base);
+    if (raydiumCpmm) return [raydiumCpmm];
+
+    const raydiumAmmV4 = raydiumAmmV4Activity(transaction, watchedAddress, base);
+    if (raydiumAmmV4) return [raydiumAmmV4];
+
+    const pumpSwapLiquidity = pumpSwapLiquidityActivity(transaction, watchedAddress, base);
+    if (pumpSwapLiquidity) return [pumpSwapLiquidity];
+
+    const meteoraDbcCreatorFeeClaim = meteoraDbcCreatorFeeClaimActivity(transaction, watchedAddress, base);
+    if (meteoraDbcCreatorFeeClaim) return [meteoraDbcCreatorFeeClaim];
 
     const swap = swapActivity(transaction, watchedAddress, base);
     if (swap) return [swap];
