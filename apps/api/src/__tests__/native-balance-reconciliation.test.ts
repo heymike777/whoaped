@@ -54,7 +54,7 @@ describe('native SOL balance reconciliation', () => {
       { fromUserAccount: candyRecipient, toUserAccount: 'additional-fee-wallet', amount: 290_754 },
     ],
     instructions: [{
-      programId: 'cndyAnrLdpjq1Ssp1z8xxDsB8dxe7u4HLNxi2K5WXZ', instructionName: 'withdraw_funds',
+      programId: 'cndyAnrLdpjq1Ssp1z8xxDsB8dxe7u4HL5Nxi2K5WXZ', instructionName: 'withdraw_funds',
       decoded: { accounts: [
         { name: 'candy_machine', pubkey: candyMachine },
         { name: 'authority', pubkey: candyRecipient },

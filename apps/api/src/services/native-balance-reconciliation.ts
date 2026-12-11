@@ -5,7 +5,7 @@ type RpcTransaction = {
   meta?: { preBalances?: number[]; postBalances?: number[] };
 };
 
-const METAPLEX_CANDY_MACHINE_V2 = 'cndyAnrLdpjq1Ssp1z8xxDsB8dxe7u4HLNxi2K5WXZ';
+const METAPLEX_CANDY_MACHINE_V2 = 'cndyAnrLdpjq1Ssp1z8xxDsB8dxe7u4HL5Nxi2K5WXZ';
 
 export function isCandyMachineRentWithdrawalFor(transaction: ParsedSolanaTransaction, address: string) {
   // This decoded instruction closes the Candy Machine and credits its authority
