@@ -328,7 +328,7 @@ describe('atomic Telegram account linking (real MongoDB replica set)', () => {
     await bot(4003);
     expect(botMessages.at(-1)).toContain('PRO inactive.');
     expect(botMessages.at(-1)).toContain('withdrawal opens');
-    position.writeBigInt64LE(BigInt(Math.floor(Date.now() / 1000)) - 1n, 80);
+    position.writeBigInt64LE(clock.readBigInt64LE(32) - 1n, 80);
     await bot(4004);
     expect(botMessages.at(-1)).toContain('ready to withdraw');
     expect(botMessages.at(-1)).toContain('The 0.5% WHOAPED fee applies only when you withdraw.');
