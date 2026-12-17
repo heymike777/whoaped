@@ -29,6 +29,13 @@ describe('mobile balance changes', () => {
     act(() => { root.update(<BalanceChanges lines={[' ', '']} />); });
     expect(root.toJSON()).toBeNull();
   });
+  it('keeps approximations separate from the token symbol and mutes their styling', () => {
+    act(() => { root = TestRenderer.create(<BalanceChanges lines={['−0.000005 SOL (<$0.01)', '+25 USDC ($24.98)', '+1 LP Token']} />); });
+    const texts = root.root.findAllByType(Text);
+    expect(texts.map(node => node.props.children)).toEqual(expect.arrayContaining(['SOL', 'USDC', 'LP Token', ' (<$0.01)', ' ($24.98)']));
+    const estimate = texts.find(node => node.props.children === ' (<$0.01)')!;
+    expect(StyleSheet.flatten(estimate.props.style).color).toBe(lightColors.textMuted);
+  });
   it('uses a red divider and label for failed transactions with real balance changes', () => {
     act(() => { root = TestRenderer.create(<BalanceChanges lines={['−0.000005 SOL']} failed />); });
     const label = root.root.findAllByType(Text).find(node => node.props.children === 'NET CHANGE')!;

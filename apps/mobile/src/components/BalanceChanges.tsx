@@ -10,11 +10,13 @@ export function BalanceChanges({ lines, walletName, failed = false }: { lines?: 
     <View testID="balance-changes" style={[styles.container, failed && styles.failedContainer]}>
       <Text numberOfLines={1} style={[walletName ? styles.walletLabel : styles.label, failed && styles.failedLabel]}>{walletName ?? 'NET CHANGE'}</Text>
       {changes.map((line, index) => {
-        const match = /^([+−-][\d,.]+)\s+(.+)$/.exec(line);
+        const match = /^([+−-][\d,.]+)\s+(.+?)(?:\s+(\((?:<)?\$[\d,]+\.\d{2}\)))?$/.exec(line);
         return match ? (
           <View key={index} style={styles.row}>
             <Text numberOfLines={1} style={styles.asset}>{match[2]}</Text>
-            <Text selectable style={[styles.amount, line.startsWith('+') ? styles.incoming : styles.outgoing]}>{match[1]}</Text>
+            <Text selectable style={[styles.amount, line.startsWith('+') ? styles.incoming : styles.outgoing]}>
+              {match[3] ? <>{match[1]}<Text style={styles.usd}>{` ${match[3]}`}</Text></> : match[1]}
+            </Text>
           </View>
         ) : <Text key={index} style={styles.neutral}>{line}</Text>;
       })}
@@ -30,7 +32,8 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   walletLabel: { color: colors.text, fontFamily: typography.semibold, fontSize: 12, marginBottom: 3 },
   row: { minHeight: 22, flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', gap: 12 },
   asset: { flex: 1, color: colors.textMuted, fontFamily: typography.medium, fontSize: 12 },
-  amount: { color: colors.text, fontFamily: typography.mono, fontSize: 13, lineHeight: 20, flexShrink: 0 },
+  amount: { color: colors.text, fontFamily: typography.mono, fontSize: 13, lineHeight: 20, maxWidth: '82%', textAlign: 'right' },
+  usd: { color: colors.textMuted, fontSize: 11 },
   incoming: { color: colors.positive },
   outgoing: { color: colors.destructive },
   neutral: { color: colors.textMuted, fontFamily: typography.regular, fontSize: 12 },

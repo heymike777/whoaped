@@ -175,9 +175,9 @@ Each observed signature produces one durable notification job per tracked wallet
 
 Acceptance: open the bot, add a wallet, verify wallet listing and removal, and confirm an actual on-chain transaction arrives with working token links. A healthy API and successful webhook registration alone do not verify Telegram delivery.
 
-### Shared mobile and Telegram accounts
+### Legacy shared mobile and Telegram accounts
 
-In mobile Settings, **Connect Telegram** creates a one-time 10-minute deep link and a six-digit comparison code. The private bot chat shows the same code and asks for explicit confirmation. Opening a link claims it for that Telegram user; confirmation consumes it atomically. Expired, cancelled and other-chat links cannot merge accounts. Cancel is available in both clients. Existing secure mobile sessions survive linking, and the connection persists across launches. A fresh installation can connect to the same Telegram identity to recover the shared account after confirmation.
+Current mobile builds no longer initiate Telegram account linking. Existing linked mobile sessions, watchlists, and notifications stay in place, and the standalone Telegram bot is unchanged. Earlier mobile builds used a one-time 10-minute deep link and six-digit comparison code, confirmed in the private bot chat. The legacy backend remains compatible with those clients.
 
 The existing Telegram account remains the canonical owner. MongoDB transactions combine the mobile wallet list, activity history, sessions, push devices, notification jobs and account entitlements. Duplicate wallets retain the Telegram wallet's name and ID; duplicate activity IDs remain aliases so old push links still resolve. Account aliases are resolved by HTTP authentication, live activity sockets and ingestion. Wallet/device/ingestion writes and merges use the same per-account transaction lock to prevent orphaned writes during linking. This requires the existing MongoDB replica-set deployment; there is no non-atomic fallback.
 
