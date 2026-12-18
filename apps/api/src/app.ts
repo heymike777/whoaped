@@ -30,6 +30,7 @@ import {
 import { getDiscoveryCatalog } from './services/kolscan-discovery.js';
 import { searchDiscoveryProfiles } from './services/discovery-search.js';
 import { getPublicWalletStats, PUBLIC_STATS_RETRY_SECONDS, PUBLIC_STATS_TTL_SECONDS } from './services/public-stats.js';
+import { trackingHealth } from './services/stream-health-monitor.js';
 
 const walletSchema = z.object({
   name: z.string().trim().min(2).max(40),
@@ -97,6 +98,17 @@ app.get('/health', async (context) => {
   } catch (error) {
     console.error('MongoDB health check failed', error);
     return context.json({ ok: false, database: 'unavailable' }, 503);
+  }
+});
+
+// Keep API database liveness separate from the stream worker's operational status.
+app.get('/health/tracking', async (context) => {
+  context.header('Cache-Control', 'no-store');
+  try {
+    const status = await trackingHealth();
+    return context.json(status, status.ok ? 200 : 503);
+  } catch {
+    return context.json({ ok: false, state: 'worker_unreachable' }, 503);
   }
 });
 

@@ -48,7 +48,7 @@ Set these as normal **Run Time** variables:
 ```text
 NODE_ENV=production
 MONGODB_DATABASE=whoaped
-HELIUS_PARSED_STREAM_URL=wss://fs-beta.helius-rpc.com
+HELIUS_PARSED_STREAM_URL=wss://beta.helius-rpc.com
 HELIUS_WALLET_REFRESH_MS=5000
 HELIUS_STREAM_PING_MS=240000
 HELIUS_BACKFILL_CONCURRENCY=4
@@ -102,6 +102,16 @@ Every non-SOL, non-stable fungible token in a tracked activity gets external act
 
 - [ ] API readiness and liveness: HTTP `GET /health` on port `8787`.
 - [ ] Worker liveness: HTTP `GET /health` on port `8080`.
+  This probe requires every planned Helius connection to acknowledge its subscriptions,
+  active WebSocket control traffic, and recent notification drain progress. The worker
+  reconnects on lost acknowledgements, stale traffic, or confirmed activity missed by a
+  quiet stream. It keeps overlapping durable slots for history recovery.
+- [ ] Independently monitor `https://api.whoaped.com/health/tracking` (HTTP 503 when
+  tracking is unavailable, the worker heartbeat is stale, or a large watchlist has
+  stopped receiving any live frames). The API also sends rate-limited outage/recovery
+  messages to the configured or pinned Discovery report administrator, independently
+  of the worker's Telegram queue. The retired Helius hostname is rewritten at runtime
+  for existing deployments; new configs should use `wss://beta.helius-rpc.com`.
 - [ ] Keep the worker instance count at `1`; multiple copies waste Helius connections even though database writes are idempotent.
 - [ ] Start with one API instance. Scale it independently only after traffic requires it.
 - [ ] Enable deployment, domain, CPU, memory, and restart alerts included in `.do/app.yaml`.

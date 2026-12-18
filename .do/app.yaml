@@ -107,7 +107,7 @@ envs:
     scope: RUN_TIME
     type: SECRET
   - key: HELIUS_PARSED_STREAM_URL
-    value: wss://fs-beta.helius-rpc.com
+    value: wss://beta.helius-rpc.com
     scope: RUN_TIME
     type: GENERAL
   - key: HELIUS_WALLET_REFRESH_MS
