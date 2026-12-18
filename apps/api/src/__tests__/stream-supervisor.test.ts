@@ -10,18 +10,22 @@ vi.mock('../services/usdc-payments.js', () => ({ drainUsdcPayments: vi.fn() }));
 vi.mock('../services/telegram-ga4.js', () => ({ drainTelegramGa4Events: vi.fn() }));
 import { drainNotificationJobs } from '../services/push.js';
 import { drainTelegramJobs } from '../services/telegram.js';
-import { ParsedStreamSupervisor, addressCheckpointId, backfillTrackedAddresses } from '../services/stream-supervisor.js';
+import { ParsedStreamSupervisor, addressCheckpointId, backfillTrackedAddresses, parsedStreamUrl } from '../services/stream-supervisor.js';
 class Socket {
   static OPEN = 1;
   static instances: Socket[] = [];
   readyState = 1;
   sent: any[] = [];
   closed = false;
+  respondsToWirePing = true;
   handlers = new Map<string, Function[]>();
   constructor(public url: string) { Socket.instances.push(this); }
   addEventListener(name: string, handler: Function) { this.handlers.set(name, [...this.handlers.get(name) ?? [], handler]); }
+  on(name: string, handler: Function) { this.addEventListener(name, handler); }
   emit(name: string, event: unknown = {}) { for (const handler of this.handlers.get(name) ?? []) handler(event); }
   send(data: string) { this.sent.push(JSON.parse(data)); }
+  ping() { if (this.respondsToWirePing) this.emit('pong'); }
+  terminate() { this.close(); }
   close() { this.closed = true; this.readyState = 3; this.emit('close', { code: 1000 }); }
 }
 let supervisor: ParsedStreamSupervisor;
@@ -42,10 +46,103 @@ beforeEach(() => {
   vi.stubEnv('HELIUS_API_KEY', 'test-key'); vi.stubGlobal('WebSocket', Socket);
   mocks.plan.mockResolvedValue(plan(['A', 'B'])); mocks.checkpoint.mockResolvedValue(null);
   mocks.backfill.mockResolvedValue({ pages: 0, processed: 0 }); mocks.resume.mockResolvedValue(undefined);
-  supervisor = new ParsedStreamSupervisor();
+  supervisor = new ParsedStreamSupervisor(url => new Socket(url) as never);
 });
 afterEach(() => { supervisor.stop(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 describe('live and recovery isolation', () => {
+  it('migrates the retired production URL even when configured explicitly', async () => {
+    vi.stubEnv('HELIUS_PARSED_STREAM_URL', 'wss://fs-beta.helius-rpc.com/');
+    await supervisor.start();
+    expect(Socket.instances[0].url).toBe('wss://beta.helius-rpc.com/?api-key=test-key');
+    expect(parsedStreamUrl('wss://proxy.example/')).toBe('wss://proxy.example');
+  });
+
+  it('does not report healthy until every subscription is acknowledged', async () => {
+    mocks.plan.mockResolvedValue(plan(Array.from({ length: 101 }, (_, index) => `wallet-${index}`)));
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    expect(supervisor.isHealthy()).toBe(false);
+    socket.emit('open');
+    socket.emit('message', { data: JSON.stringify({ id: 1, result: 101 }) });
+    await flush();
+    expect(supervisor.isHealthy()).toBe(false);
+    socket.emit('message', { data: JSON.stringify({ id: 2, result: 102 }) });
+    await flush();
+    expect(supervisor.isHealthy()).toBe(true);
+    socket.close();
+    expect(supervisor.isHealthy()).toBe(false);
+  });
+
+  it('terminates and reconnects when the subscription acknowledgement never arrives', async () => {
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    socket.emit('open');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(socket.closed).toBe(true);
+    expect(supervisor.isHealthy()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(Socket.instances).toHaveLength(2);
+  });
+
+  it('reconnects a half-open connection even though MongoDB refreshes succeed', async () => {
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    acknowledge(socket, 200);
+    await flush();
+    expect(supervisor.isHealthy()).toBe(true);
+    socket.respondsToWirePing = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(socket.closed).toBe(true);
+    expect(supervisor.isHealthy()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(Socket.instances).toHaveLength(2);
+    acknowledge(Socket.instances[1], 350);
+    await flush();
+    expect(supervisor.isHealthy()).toBe(true);
+  });
+
+  it('keeps quiet connected wallets healthy using actual WebSocket pongs', async () => {
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    acknowledge(socket, 200);
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(Socket.instances).toHaveLength(1);
+    expect(supervisor.isHealthy()).toBe(true);
+  });
+
+  it('reconnects a silent but ping-responsive stream when REST confirms newer activity', async () => {
+    const rpc = vi.fn().mockResolvedValue(new Response(JSON.stringify({ result: [{ slot: 900 }] })));
+    vi.stubGlobal('fetch', rpc);
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    acknowledge(socket, 200);
+    await flush();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(rpc).toHaveBeenCalledWith(expect.stringContaining('mainnet.helius-rpc.com'), expect.objectContaining({
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress', params: ['A', { limit: 1, commitment: 'confirmed' }] }),
+    }));
+    expect(socket.closed).toBe(true);
+    expect(supervisor.isHealthy()).toBe(false);
+  });
+
+  it('saves durable live progress with an overlap when JSON-RPC ping provides no slot', async () => {
+    mocks.plan.mockResolvedValue(plan(['A']));
+    const rpc = vi.fn().mockResolvedValue(new Response(JSON.stringify({ result: 100 })));
+    vi.stubGlobal('fetch', rpc);
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    acknowledge(socket, null);
+    await vi.advanceTimersByTimeAsync(1_500);
+    await flush();
+    expect(mocks.resume).toHaveBeenCalledWith(['A'], 100);
+    socket.emit('message', tx('fresh', 400));
+    await flush();
+    expect(mocks.ingest).toHaveBeenCalled();
+    expect(mocks.bulkSave).toHaveBeenCalledWith([{
+      updateOne: { filter: { _id: addressCheckpointId('A') }, update: { $max: { lastSlot: 250 }, $set: { updatedAt: expect.any(Date) } }, upsert: true },
+    }], { ordered: false });
+  });
+
   it('processes live frames during a blocked backfill without advancing past the gap', async () => {
     mocks.plan.mockResolvedValue(plan(['A']));
     mocks.checkpoint.mockResolvedValue({ lastSlot: 100 });

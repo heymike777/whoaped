@@ -3,6 +3,7 @@ import { WebSocketServer } from 'ws';
 
 import { app } from './app.js';
 import { activityRealtimeHub } from './realtime.js';
+import { checkTrackingMonitor } from './services/stream-health-monitor.js';
 
 app.get('/realtime/activities', upgradeWebSocket(() => {
   let authenticated = false;
@@ -51,7 +52,17 @@ const server = serve({ fetch: app.fetch, port, websocket: { server: websocketSer
   console.log(`WhoAped API listening on http://localhost:${info.port}`);
 });
 
+let monitoring = false;
+const monitorTimer = process.env.NODE_ENV === 'production' ? setInterval(() => {
+  if (monitoring) return;
+  monitoring = true;
+  void checkTrackingMonitor()
+    .catch(() => console.warn('solana_tracking_monitor_failed'))
+    .finally(() => { monitoring = false; });
+}, 30_000) : undefined;
+
 const shutdown = () => {
+  clearInterval(monitorTimer);
   activityRealtimeHub.stop().finally(() => {
     websocketServer.close();
     server.close();
