@@ -59,8 +59,10 @@ describe('live and recovery isolation', () => {
 
   it('does not report healthy until every subscription is acknowledged', async () => {
     mocks.plan.mockResolvedValue(plan(Array.from({ length: 101 }, (_, index) => `wallet-${index}`)));
+    expect(supervisor.isReadyForDeployment()).toBe(false);
     await supervisor.start();
     const socket = Socket.instances[0];
+    expect(supervisor.isReadyForDeployment()).toBe(true);
     expect(supervisor.isHealthy()).toBe(false);
     socket.emit('open');
     socket.emit('message', { data: JSON.stringify({ id: 1, result: 101 }) });
@@ -71,6 +73,9 @@ describe('live and recovery isolation', () => {
     expect(supervisor.isHealthy()).toBe(true);
     socket.close();
     expect(supervisor.isHealthy()).toBe(false);
+    expect(supervisor.isReadyForDeployment()).toBe(true);
+    supervisor.stop();
+    expect(supervisor.isReadyForDeployment()).toBe(false);
   });
 
   it('terminates and reconnects when the subscription acknowledgement never arrives', async () => {
@@ -82,6 +87,19 @@ describe('live and recovery isolation', () => {
     expect(supervisor.isHealthy()).toBe(false);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(Socket.instances).toHaveLength(2);
+  });
+
+  it('keeps deployment readiness during prolonged upstream rejection but not a stale database plan', async () => {
+    await supervisor.start();
+    // The old instance can occupy the upstream slot for an entire rollout.
+    await vi.advanceTimersByTimeAsync(12 * 60_000);
+    expect(Socket.instances.length).toBeGreaterThan(1);
+    expect(supervisor.isReadyForDeployment()).toBe(true);
+    expect(supervisor.isHealthy()).toBe(false);
+    mocks.plan.mockImplementation(() => new Promise(() => {}));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(supervisor.isReadyForDeployment()).toBe(false);
+    expect(supervisor.isHealthy()).toBe(false);
   });
 
   it('reconnects a half-open connection even though MongoDB refreshes succeed', async () => {

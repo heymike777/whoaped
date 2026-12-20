@@ -19,7 +19,8 @@ describe('worker health', () => {
 
   it('answers probes before startup completes but only returns 200 while ready', async () => {
     let ready = false;
-    server = await listenWorkerHealth(0, () => ready);
+    let tracking = false;
+    server = await listenWorkerHealth(0, () => ready, () => tracking);
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a TCP listener');
     expect(address.address).toBe('0.0.0.0');
@@ -31,13 +32,18 @@ describe('worker health', () => {
     };
     expect(await probe('/health')).toEqual([503, { ok: false }]);
     expect(await probe('/')).toEqual([503, { ok: false }]);
+    expect(await probe('/health/tracking')).toEqual([503, { ok: false }]);
     ready = true;
     expect(await probe('/health')).toEqual([200, { ok: true }]);
     expect(await probe('/')).toEqual([200, { ok: true }]);
+    expect(await probe('/health/tracking')).toEqual([503, { ok: false }]);
+    tracking = true;
+    expect(await probe('/health/tracking')).toEqual([200, { ok: true }]);
     const missing = await fetch(base + '/other');
     expect(missing.status).toBe(404);
     await missing.text();
     ready = false;
     expect(await probe('/health')).toEqual([503, { ok: false }]);
+    expect(await probe('/health/tracking')).toEqual([503, { ok: false }]);
   });
 });

@@ -223,10 +223,17 @@ export class ParsedStreamSupervisor {
     this.connectionHealth.clear();
   }
 
-  isHealthy() {
+  // Deployment readiness is about the worker and its database-backed plan,
+  // not the upstream connection. During a rolling deploy the old worker may
+  // still hold the Helius connection, and the replacement can retry it safely.
+  isReadyForDeployment() {
     const maximumRefreshAge = Math.max(REFRESH_MS * 3, 30_000);
+    return !this.stopped && this.lastRefreshAt > 0 && Date.now() - this.lastRefreshAt <= maximumRefreshAge;
+  }
+
+  isHealthy() {
     const now = Date.now();
-    return !this.stopped && now - this.lastRefreshAt <= maximumRefreshAge
+    return this.isReadyForDeployment()
       && this.connectionHealth.size === this.expectedConnections
       && [...this.connectionHealth.values()].every(connection => connection.acknowledged
         && now - connection.lastTransportAt < TRANSPORT_TIMEOUT_MS
