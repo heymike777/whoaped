@@ -11,13 +11,13 @@ export function workerHealthPorts(port = process.env.PORT): number[] {
   return [...new Set([primary, DEFAULT_WORKER_PORT, SHARED_IMAGE_PORT])];
 }
 
-export async function listenWorkerHealth(port: number, isReady: () => boolean): Promise<Server> {
+export async function listenWorkerHealth(port: number, isReady: () => boolean, isTrackingHealthy: () => boolean = isReady): Promise<Server> {
   const server = createServer((request, response) => {
-    if (request.url !== '/health' && request.url !== '/') {
+    if (request.url !== '/health' && request.url !== '/' && request.url !== '/health/tracking') {
       response.writeHead(404).end();
       return;
     }
-    const ok = isReady();
+    const ok = isReady() && (request.url !== '/health/tracking' || isTrackingHealthy());
     response.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({ ok }));
   });

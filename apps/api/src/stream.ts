@@ -42,8 +42,12 @@ const publishHeartbeat = () => {
 try {
   // Open listeners before MongoDB initialization. Until the first plan loads,
   // HTTP probes receive 503 instead of a misleading success or a silent timeout.
+  // After that, deployment probes must not wait for Helius: the old worker may
+  // hold the upstream connection until DigitalOcean finishes rolling over.
   for (const port of workerHealthPorts()) {
-    const server = await listenWorkerHealth(port, () => ready && supervisor.isHealthy());
+    const server = await listenWorkerHealth(port,
+      () => ready && supervisor.isReadyForDeployment(),
+      () => supervisor.isHealthy());
     if (stopping) { server.close(); break; }
     healthServers.push(server);
     console.info('Stream worker health endpoint listening', { port });

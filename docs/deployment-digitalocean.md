@@ -101,9 +101,13 @@ Every non-SOL, non-stable fungible token in a tracked activity gets external act
 ## 4. Health checks and scaling
 
 - [ ] API readiness and liveness: HTTP `GET /health` on port `8787`.
-- [ ] Worker liveness: HTTP `GET /health` on port `8080`.
-  This probe requires every planned Helius connection to acknowledge its subscriptions,
-  active WebSocket control traffic, and recent notification drain progress. The worker
+- [ ] Worker deployment readiness/liveness: HTTP `GET /health` on port `8080`.
+  This probe requires initialization and a fresh database-backed subscription plan.
+  It does not depend on upstream Helius acknowledgements, so overlapping worker
+  instances cannot deadlock a rolling deployment. The worker's separate internal
+  `/health/tracking` probe and persisted heartbeat require every planned Helius
+  connection to acknowledge its subscriptions, active WebSocket control traffic,
+  and recent notification drain progress. The worker
   reconnects on lost acknowledgements, stale traffic, or confirmed activity missed by a
   quiet stream. It keeps overlapping durable slots for history recovery.
 - [ ] Independently monitor `https://api.whoaped.com/health/tracking` (HTTP 503 when
