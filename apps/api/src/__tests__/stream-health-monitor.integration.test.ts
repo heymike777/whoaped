@@ -76,11 +76,23 @@ describe('independent tracking health monitor', () => {
     expect(notices.send.mock.lastCall?.[1].text).toContain('historical transaction recovery');
   });
 
-  it('does not silently mark many watched addresses healthy when live frames stop', async () => {
-    await monitor.publishWorkerHeartbeat(true, false, time(16 * 60_000), { watchedAddresses: 100, lastLiveFrameAt: start });
-    expect(await monitor.trackingHealth(time(16 * 60_000))).toEqual({ ok: false, state: 'no_live_frames' });
-    await monitor.publishWorkerHeartbeat(true, false, time(16 * 60_000), { watchedAddresses: 1, lastLiveFrameAt: start });
-    expect(await monitor.trackingHealth(time(16 * 60_000))).toEqual({ ok: true, state: 'healthy' });
+  it('allows a full hour of live stream inactivity before warning on a large watchlist', async () => {
+    const hour = 60 * 60_000;
+    for (const ms of [15 * 60_000, 30 * 60_000, hour - 1]) {
+      await monitor.publishWorkerHeartbeat(true, false, time(ms), { watchedAddresses: 100, lastLiveFrameAt: start });
+      expect(await monitor.trackingHealth(time(ms))).toEqual({ ok: true, state: 'healthy' });
+      await monitor.checkTrackingMonitor(time(ms));
+    }
+    expect(notices.send).not.toHaveBeenCalled();
+    await monitor.publishWorkerHeartbeat(true, false, time(hour), { watchedAddresses: 100, lastLiveFrameAt: start });
+    expect(await monitor.trackingHealth(time(hour))).toEqual({ ok: false, state: 'no_live_frames' });
+    await monitor.checkTrackingMonitor(time(hour));
+    await monitor.publishWorkerHeartbeat(true, false, time(hour + 90_000), { watchedAddresses: 100, lastLiveFrameAt: start });
+    await monitor.checkTrackingMonitor(time(hour + 90_000));
+    expect(notices.send).toHaveBeenCalledTimes(1);
+    expect(notices.send.mock.lastCall?.[1].text).toContain('more than 60 minutes');
+    await monitor.publishWorkerHeartbeat(true, false, time(hour + 91_000), { watchedAddresses: 1, lastLiveFrameAt: start });
+    expect(await monitor.trackingHealth(time(hour + 91_000))).toEqual({ ok: true, state: 'healthy' });
   });
 
   it('uses no ordinary Telegram user as an alert recipient when admin is absent', async () => {
