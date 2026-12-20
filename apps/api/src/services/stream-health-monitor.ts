@@ -7,7 +7,8 @@ export const WORKER_HEARTBEAT_MS = 15_000;
 const WORKER_STALE_MS = 90_000;
 const OUTAGE_GRACE_MS = 90_000;
 const RECOVERY_GRACE_MS = 15 * 60_000;
-const LIVE_FRAME_STALE_MS = 15 * 60_000;
+const LIVE_FRAME_STALE_MINUTES = 60;
+const LIVE_FRAME_STALE_MS = LIVE_FRAME_STALE_MINUTES * 60_000;
 const ALERT_INTERVAL_MS = 60 * 60_000;
 
 type Heartbeat = {
@@ -94,7 +95,7 @@ export async function checkTrackingMonitor(now = new Date()) {
   const text = status.state === 'recovering'
     ? '🟠 WhoAped incident: historical transaction recovery has been incomplete for more than 15 minutes. Live tracking is connected; history is still retrying.'
     : status.state === 'no_live_frames'
-      ? '🟠 WhoAped warning: no live transaction frames arrived for more than 15 minutes despite active subscriptions. This may indicate an upstream delivery outage. The watchdog is checking confirmed onchain activity.'
+      ? `🟠 WhoAped warning: no live transaction frames arrived for more than ${LIVE_FRAME_STALE_MINUTES} minutes despite active subscriptions. This may indicate an upstream delivery outage. The watchdog is checking confirmed onchain activity.`
       : '🔴 WhoAped incident: wallet tracking is unhealthy or the stream worker is unreachable. The stream watchdog is retrying automatically. Check https://api.whoaped.com/health/tracking.';
   try {
     const sent = await sendAdminNotice(text);

@@ -108,7 +108,7 @@ Every non-SOL, non-stable fungible token in a tracked activity gets external act
   quiet stream. It keeps overlapping durable slots for history recovery.
 - [ ] Independently monitor `https://api.whoaped.com/health/tracking` (HTTP 503 when
   tracking is unavailable, the worker heartbeat is stale, or a large watchlist has
-  stopped receiving any live frames). The API also sends rate-limited outage/recovery
+  stopped receiving any live frames for an hour). The API also sends rate-limited outage/recovery
   messages to the configured or pinned Discovery report administrator, independently
   of the worker's Telegram queue. The retired Helius hostname is rewritten at runtime
   for existing deployments; new configs should use `wss://beta.helius-rpc.com`.
