@@ -323,4 +323,81 @@ describe('per-account transaction limits', () => {
     const resumed = await app.request(`/internal/accounts/${user}/tracking`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer test-internal-secret' }, body: JSON.stringify({ paused: false }) });
     expect(resumed.status).toBe(200); expect((await db.trackingStates.findOne({ _id: user }))?.resumePending).toBe(true);
   });
+
+  it('pauses future mobile and Telegram accounts without subscribing or making paid history requests, and resumes only temporary pauses', async () => {
+    const maintenance = await import('../services/tracking-maintenance.js');
+    const { createAnonymousSession } = await import('../auth.js');
+    const manual = 'manual-pause';
+    await db.users.insertOne({ _id: manual, createdAt: now });
+    await db.trackingStates.insertOne({ _id: manual, paused: true, resumePending: true, updatedAt: now });
+    expect(await maintenance.setTrackingMaintenance(true, user, now)).toEqual({ enabled: true, changedAccounts: 1 });
+    const mode = await maintenance.trackingMaintenance(db);
+    const mobile = await createAnonymousSession();
+    const { handleTelegramUpdate } = await import('../services/telegram.js');
+    await handleTelegramUpdate({ update_id: 456, message: { chat: { id: 456, type: 'private' }, from: { id: 456 }, text: '/start' } });
+    vi.mocked(fetch).mockClear();
+    for (const id of [other, mobile.userId, 'telegram:456']) {
+      expect(await db.trackingStates.findOne({ _id: id })).toMatchObject({ paused: true, resumePending: true, creditConservationPause: { batch: mode?.batch } });
+      expect(await quota.getTrackingStatus(id)).toMatchObject({ paused: true, resuming: false });
+      expect((await quota.admitAccountTransaction(id, 'blocked', 301, now)).allowed).toBe(false);
+    }
+    const newAddress = 'new-only';
+    await db.wallets.insertMany([
+      { _id: 'new-mobile', userId: mobile.userId, address: newAddress, name: 'New', chain: 'solana', status: 'active', createdAt: now },
+      { _id: 'new-telegram', userId: 'telegram:456', address, name: 'Shared', chain: 'solana', status: 'active', createdAt: now },
+    ]);
+    expect((await quota.eligibleSubscriptionPlan(now)).addresses).toEqual([exclusive, address]);
+    expect(await quota.backfillStartSlot(newAddress, 1, 1000, now)).toBeNull();
+    await history(newAddress, 1, 1000);
+    expect(fetch).not.toHaveBeenCalled();
+    expect((await quota.admitAccountTransaction(user, 'owner-allowed', 302, now)).allowed).toBe(true);
+    expect(await db.telegramJobs.countDocuments()).toBe(0);
+    expect(await db.notificationJobs.countDocuments()).toBe(0);
+    expect(await maintenance.setTrackingMaintenance(false, undefined, now)).toEqual({ enabled: false, changedAccounts: 3 });
+    expect(await db.trackingStates.findOne({ _id: manual })).toMatchObject({ paused: true });
+    expect(await db.trackingStates.findOne({ _id: mobile.userId })).toMatchObject({ paused: false, resumePending: true });
+    expect((await quota.eligibleSubscriptionPlan(now)).addresses).toContain(newAddress);
+    expect(await quota.backfillStartSlot(newAddress, 1, 1000, now)).toBeNull();
+    await quota.resumeAccountsAtSlot([newAddress, address], 500, now);
+    expect(await quota.backfillStartSlot(newAddress, 1, 1000, now)).toBe(501);
+    expect((await quota.admitAccountTransaction(mobile.userId, 'during-pause', 499, now)).allowed).toBe(false);
+    expect((await quota.admitAccountTransaction(mobile.userId, 'after-pause', 501, now)).allowed).toBe(true);
+  });
+
+  it('enforces the global guard even if an account pause row was absent or manually cleared', async () => {
+    const maintenance = await import('../services/tracking-maintenance.js');
+    await maintenance.setTrackingMaintenance(true, user, now);
+    await quota.setAccountTrackingPaused(other, false, now);
+    await db.trackingStates.deleteOne({ _id: other });
+    const wallet = { _id: 'other-exclusive', userId: other, name: 'New', address: 'new-only', chain: 'solana' as const, status: 'active' as const, createdAt: now };
+    await db.wallets.insertOne(wallet);
+    expect((await quota.eligibleSubscriptionPlan(now)).addresses).not.toContain(wallet.address);
+    expect(await quota.walletTrackingEligible(wallet, 123)).toBe(false);
+    expect(await quota.backfillStartSlot(wallet.address, 1, 123, now)).toBeNull();
+    expect((await quota.admitAccountTransaction(other, 'not-admitted', 123, now)).allowed).toBe(false);
+    expect(await quota.getTrackingStatus(other)).toMatchObject({ paused: true });
+  });
+
+  it('keeps the allowed account available when a maintenance-paused mobile account is linked', async () => {
+    const maintenance = await import('../services/tracking-maintenance.js');
+    await maintenance.setTrackingMaintenance(true, user, now);
+    await database.withDatabaseTransaction((d, session) => accounts.mergeAccountData(d, session, other, user, now));
+    expect(await db.trackingStates.findOne({ _id: user })).toMatchObject({ paused: false });
+    expect((await quota.eligibleSubscriptionPlan(now)).addresses).toEqual([exclusive, address]);
+    expect(await quota.getTrackingStatus(user)).toMatchObject({ paused: false });
+    expect((await maintenance.trackingMaintenance(db))?.allowedAccountId).toBe(user);
+  });
+
+  it('protects the global maintenance endpoint and allows an authorized toggle', async () => {
+    const { app } = await import('../app.js');
+    vi.stubEnv('INTERNAL_JOB_SECRET', 'test-internal-secret');
+    const path = '/internal/tracking-maintenance';
+    const body = JSON.stringify({ enabled: true, allowedAccountId: user });
+    expect((await app.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body })).status).toBe(401);
+    const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer test-internal-secret' };
+    expect((await app.request(path, { method: 'POST', headers, body })).status).toBe(200);
+    expect(await quota.getTrackingStatus(other)).toMatchObject({ paused: true });
+    expect((await app.request(path, { method: 'POST', headers, body: JSON.stringify({ enabled: false }) })).status).toBe(200);
+    expect(await quota.getTrackingStatus(other)).toMatchObject({ paused: false, resuming: true });
+  });
 });

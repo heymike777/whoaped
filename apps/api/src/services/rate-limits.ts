@@ -4,6 +4,7 @@ import { collections, type Collections, type TrackingStateDocument, type WalletD
 import { premiumAccess } from './premium-access.js';
 import { canonicalAccountId, withAccountMutation } from './accounts.js';
 import { telegramChatOwnerFilter } from './telegram-chat-owner.js';
+import { lockTrackingMaintenance, maintenanceBlocks, trackingMaintenance } from './tracking-maintenance.js';
 
 // Policies are selected exclusively from server-verified, time-limited paid access.
 export const FREE_TRANSACTION_LIMITS = [
@@ -90,6 +91,7 @@ export async function startCooldown(db: Collections, session: ClientSession, use
 
 export async function admitAccountTransaction(userId: string, txHash: string, slot: number, now = new Date()) {
   return withAccountMutation(userId, async (db, session, accountId) => {
+    if (maintenanceBlocks(await trackingMaintenance(db, session), accountId)) return { allowed: false, cooldownStarted: false, accountId };
     const state = await db.trackingStates.findOne({ _id: accountId }, { session });
     if (trackingBlocked(state, now) || slot <= (state?.ignoreThroughSlot ?? -1)) return { allowed: false, cooldownStarted: false, accountId };
     if (await db.rateEvents.findOne({ userId: accountId, chain: 'solana', txHash }, { session })) return { allowed: true, cooldownStarted: false, accountId };
@@ -105,12 +107,13 @@ export async function admitAccountTransaction(userId: string, txHash: string, sl
 
 export async function getTrackingStatus(userId: string, hasPremium?: boolean) {
   const db = await collections();
+  const globallyPaused = maintenanceBlocks(await trackingMaintenance(db), userId);
   const state = await db.trackingStates.findOne({ _id: userId });
   const premium = hasPremium ?? (await premiumAccess(userId, db)).active;
   const limits = premium ? PREMIUM_TRANSACTION_LIMITS : FREE_TRANSACTION_LIMITS;
   return {
-    paused: Boolean(state?.paused), cooldownUntil: state?.cooldownUntil ?? null,
-    resuming: Boolean(state?.resumePending && !subscriptionBlocked(state)), reason: state?.reason ?? null,
+    paused: globallyPaused || Boolean(state?.paused), cooldownUntil: state?.cooldownUntil ?? null,
+    resuming: Boolean(!globallyPaused && state?.resumePending && !subscriptionBlocked(state)), reason: globallyPaused ? 'Tracking is temporarily paused.' : state?.reason ?? null,
     tier: premium ? 'premium' : 'free',
     limits: Object.fromEntries(limits.map(p => [p.name, p.limit])),
   };
@@ -119,7 +122,8 @@ export async function getTrackingStatus(userId: string, hasPremium?: boolean) {
 export async function setAccountTrackingPaused(userId: string, paused: boolean, now = new Date()) {
   return withAccountMutation(userId, async (db, session, accountId) => {
     const previous = await db.trackingStates.findOne({ _id: accountId }, { session });
-    await db.trackingStates.updateOne({ _id: accountId }, { $set: { paused, resumePending: true, updatedAt: now } }, { session, upsert: true });
+    // An explicit account-level override is independent of maintenance mode.
+    await db.trackingStates.updateOne({ _id: accountId }, { $set: { paused, resumePending: true, updatedAt: now }, $unset: { creditConservationPause: '' } }, { session, upsert: true });
     if (paused && !previous?.paused) await queueTrackingNotice(db, session, accountId,
       'Tracking has been paused for your account. Your wallets are no longer monitored. Transactions during this pause will not be collected or backfilled.', null, now);
     return { accountId, paused };
@@ -128,8 +132,9 @@ export async function setAccountTrackingPaused(userId: string, paused: boolean, 
 
 export async function eligibleSubscriptionPlan(now = new Date()) {
   const db = await collections();
+  const mode = await trackingMaintenance(db);
   const wallets = await db.wallets.find<Pick<WalletDocument, 'userId' | 'address'>>(
-    { chain: 'solana', deletedAt: null, status: { $ne: 'error' } },
+    { chain: 'solana', deletedAt: null, status: { $ne: 'error' }, ...(mode ? { userId: mode.allowedAccountId } : {}) },
     { projection: { _id: 0, userId: 1, address: 1 } },
   ).toArray();
   const owners = [...new Set(wallets.map(w => w.userId))];
@@ -152,9 +157,11 @@ export async function eligibleSubscriptionPlan(now = new Date()) {
 /** A fresh ping gives a reliable Solana slot at the end of a pause, without an extra RPC request. */
 export async function resumeAccountsAtSlot(addresses: string[], slot: number, now = new Date()) {
   const db = await collections();
+  const mode = await trackingMaintenance(db);
   const userIds = await db.wallets.distinct('userId', { address: { $in: addresses }, deletedAt: null, chain: 'solana' });
   const resuming = await db.trackingStates.find({ _id: { $in: userIds }, resumePending: true }).toArray();
   for (const { _id: userId } of resuming) await withAccountMutation(userId, async (database, session, accountId) => {
+    if (maintenanceBlocks(mode, accountId) || maintenanceBlocks(await trackingMaintenance(database, session), accountId)) return;
     const state = await database.trackingStates.findOne({ _id: accountId }, { session });
     if (!state?.resumePending || subscriptionBlocked(state, now)) return;
     // A merge may combine more usage than any one pre-merge account had.
@@ -172,10 +179,11 @@ export async function resumeAccountsAtSlot(addresses: string[], slot: number, no
 /** Re-evaluated before every paid history request, including each pagination page. */
 export async function backfillStartSlot(address: string, requestedFrom: number, toSlot: number, now = new Date()) {
   const db = await collections();
+  const mode = await trackingMaintenance(db);
   // Match by the wallet address index, then resolve each owner's state by _id
   // inside the same command. An owner with no state still permits backfill.
   const wallets = await db.wallets.aggregate<{ tracking: BackfillState[] }>([
-    { $match: { address, chain: 'solana', deletedAt: null, status: { $ne: 'error' } } },
+    { $match: { address, chain: 'solana', deletedAt: null, status: { $ne: 'error' }, ...(mode ? { userId: mode.allowedAccountId } : {}) } },
     { $lookup: {
       from: db.trackingStates.collectionName, localField: 'userId', foreignField: '_id', as: 'tracking',
     } },
@@ -194,6 +202,7 @@ export async function walletTrackingEligible(wallet: WalletDocument, slot: numbe
   if (blockTime && blockTime * 1000 < wallet.createdAt.getTime() - 1000) return false;
   const db = await collections();
   const userId = await canonicalAccountId(wallet.userId, db);
+  if (maintenanceBlocks(await trackingMaintenance(db), userId)) return false;
   const state = await db.trackingStates.findOne({ _id: userId });
   return !trackingBlocked(state) && slot > (state?.ignoreThroughSlot ?? -1);
 }
@@ -210,10 +219,19 @@ export async function mergeAccountRateLimits(db: Collections, session: ClientSes
   }
   const source = await db.trackingStates.findOne({ _id: sourceId }, options);
   const target = await db.trackingStates.findOne({ _id: targetId }, options);
-  if (source) await db.trackingStates.updateOne({ _id: targetId }, { $set: {
-    paused: Boolean(source.paused || target?.paused), resumePending: Boolean(source.resumePending || target?.resumePending),
-    ignoreThroughSlot: Math.max(source.ignoreThroughSlot ?? -1, target?.ignoreThroughSlot ?? -1), updatedAt: now,
-  }, $max: { cooldownUntil: source.cooldownUntil ?? new Date(0) } }, { ...options, upsert: true });
+  let mode = await lockTrackingMaintenance(db, session);
+  if (mode?.allowedAccountId === sourceId) {
+    await db.trackingMaintenance.updateOne({ _id: 'global' }, { $set: { allowedAccountId: targetId, updatedAt: now } }, options);
+    mode = { ...mode, allowedAccountId: targetId };
+  }
+  const manuallyPaused = Boolean((source?.paused && !source.creditConservationPause) || (target?.paused && !target.creditConservationPause));
+  const marker = !manuallyPaused && (mode ? maintenanceBlocks(mode, targetId) ? { batch: mode.batch, pausedAt: now } : undefined
+    : target?.creditConservationPause ?? source?.creditConservationPause);
+  if (source || target || marker) await db.trackingStates.updateOne({ _id: targetId }, { $set: {
+    paused: manuallyPaused || Boolean(marker), resumePending: Boolean(source?.resumePending || target?.resumePending || marker),
+    ignoreThroughSlot: Math.max(source?.ignoreThroughSlot ?? -1, target?.ignoreThroughSlot ?? -1), updatedAt: now,
+    ...(marker ? { creditConservationPause: marker } : {}),
+  }, ...(marker ? {} : { $unset: { creditConservationPause: '' } }), $max: { cooldownUntil: source?.cooldownUntil ?? new Date(0) } }, { ...options, upsert: true });
   const existingUntil = Math.max(source?.cooldownUntil?.getTime() ?? 0, target?.cooldownUntil?.getTime() ?? 0);
   const deadline = await quotaDeadline(db, targetId, now, session, true);
   if (deadline && deadline.until.getTime() > existingUntil) await startCooldown(db, session, targetId, deadline.until, deadline.reason, now);

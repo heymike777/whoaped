@@ -20,6 +20,7 @@ import { answerStarsPreCheckout, billingCatalog } from './services/billing.js';
 import { createUsdcOrder, getPaymentOrder, reportUsdcSignature } from './services/usdc-payments.js';
 import { revenueCatConfig, revenueCatCustomer, revenueCatWebhookSchema, syncRevenueCatCustomer, webhookCustomerIds } from './services/revenuecat.js';
 import { getTrackingStatus, setAccountTrackingPaused } from './services/rate-limits.js';
+import { setTrackingMaintenance, TrackingMaintenanceError } from './services/tracking-maintenance.js';
 import { authorizedTelegramWebhook, telegramUpdateSchema } from './services/telegram.js';
 import { completePayboxImport, createPayboxImport, deletePayboxImport, getPayboxImport, payboxAvailable } from './services/paybox.js';
 import { seekerStakingOffer, stakeFastConfig } from './config/stakefast.js';
@@ -483,6 +484,22 @@ app.post('/internal/accounts/:userId/tracking', async (context) => {
   if (!parsed.success) return context.json({ error: 'Expected a paused boolean.' }, 400);
   const result = await setAccountTrackingPaused(context.req.param('userId'), parsed.data.paused);
   return context.json({ ...result, tracking: await getTrackingStatus(result.accountId) });
+});
+
+app.post('/internal/tracking-maintenance', async (context) => {
+  const secret = context.req.header('authorization')?.replace('Bearer ', '') ?? '';
+  const expected = process.env.INTERNAL_JOB_SECRET ?? '';
+  if (!expected || !safeSecretEqual(secret, expected)) return context.json({ error: 'Unauthorized.' }, 401);
+  const parsed = z.discriminatedUnion('enabled', [
+    z.object({ enabled: z.literal(true), allowedAccountId: z.string().min(1).max(128) }),
+    z.object({ enabled: z.literal(false) }),
+  ]).safeParse(await context.req.json().catch(() => null));
+  if (!parsed.success) return context.json({ error: 'Expected enabled and an allowed account when enabling.' }, 400);
+  try { return context.json(await setTrackingMaintenance(parsed.data.enabled, parsed.data.enabled ? parsed.data.allowedAccountId : undefined)); }
+  catch (error) {
+    if (error instanceof TrackingMaintenanceError) return context.json({ error: error.message }, 409);
+    throw error;
+  }
 });
 
 app.post('/internal/jobs/drain', async (context) => {

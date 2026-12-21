@@ -120,6 +120,18 @@ Every non-SOL, non-stable fungible token in a tracked activity gets external act
 - [ ] Start with one API instance. Scale it independently only after traffic requires it.
 - [ ] Enable deployment, domain, CPU, memory, and restart alerts included in `.do/app.yaml`.
 
+### Temporary tracking maintenance
+
+The authenticated internal `POST /internal/tracking-maintenance` endpoint accepts
+`{"enabled":true,"allowedAccountId":"<canonical account ID>"}` or `{"enabled":false}`.
+It uses the existing internal job secret and requires no restart. Enabling keeps
+only the allowed account eligible for Helius subscriptions, live ingestion, and
+paid history requests. New mobile and Telegram accounts are automatically paused;
+wallets, account records, and transaction history are retained. The maintenance
+marker distinguishes temporary pauses from individual admin pauses. Disabling
+resumes only maintenance-paused accounts and establishes a fresh slot floor so
+the paused time is not backfilled. No notification broadcast is sent.
+
 The public health endpoint is ready only when MongoDB responds:
 
 ```json

@@ -1,4 +1,5 @@
 import { collections } from '../db.js';
+import { trackingMaintenance } from './tracking-maintenance.js';
 
 export const PUBLIC_STATS_TTL_SECONDS = 300;
 export const PUBLIC_STATS_RETRY_SECONDS = 30;
@@ -10,8 +11,9 @@ let retryAt = 0;
 
 async function readWalletStats(asOf: Date): Promise<WalletStats> {
   const db = await collections();
+  const mode = await trackingMaintenance(db);
   const result = await db.wallets.aggregate<{ uniqueWalletsTracked: number }>([
-    { $match: { chain: 'solana', status: 'active', deletedAt: null } },
+    { $match: { chain: 'solana', status: 'active', deletedAt: null, ...(mode ? { userId: mode.allowedAccountId } : {}) } },
     // Use the same account-level exclusions as trackingBlocked. Match before
     // deduplication so a paused subscriber does not hide another active watch.
     { $lookup: {

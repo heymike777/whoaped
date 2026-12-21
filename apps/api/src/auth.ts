@@ -1,8 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Context, Next } from 'hono';
 
-import { collections } from './db.js';
+import { collections, withDatabaseTransaction } from './db.js';
 import { canonicalAccountId } from './services/accounts.js';
+import { pauseNewAccountForMaintenance } from './services/tracking-maintenance.js';
 
 export type Variables = { userId: string };
 
@@ -13,15 +14,17 @@ export function hashToken(token: string) {
 export async function createAnonymousSession() {
   const userId = randomUUID();
   const token = randomBytes(32).toString('base64url');
-  const db = await collections();
   const now = new Date();
-  await db.users.insertOne({ _id: userId, createdAt: now });
-  await db.sessions.insertOne({
-    _id: randomUUID(),
-    userId,
-    tokenHash: hashToken(token),
-    expiresAt: new Date(now.getTime() + 365 * 24 * 60 * 60 * 1_000),
-    createdAt: now,
+  await withDatabaseTransaction(async (db, session) => {
+    await db.users.insertOne({ _id: userId, createdAt: now }, { session });
+    await pauseNewAccountForMaintenance(db, session, userId, now);
+    await db.sessions.insertOne({
+      _id: randomUUID(),
+      userId,
+      tokenHash: hashToken(token),
+      expiresAt: new Date(now.getTime() + 365 * 24 * 60 * 60 * 1_000),
+      createdAt: now,
+    }, { session });
   });
   return { token, userId };
 }

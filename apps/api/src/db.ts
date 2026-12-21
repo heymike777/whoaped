@@ -119,6 +119,10 @@ export type PipelineCheckpointDocument = { _id: string; lastSlot: number; update
 export type TrackingStateDocument = {
   _id: string; paused?: boolean; cooldownUntil?: Date; cooldownStartedAt?: Date;
   reason?: string; resumePending?: boolean; ignoreThroughSlot?: number; updatedAt: Date;
+  creditConservationPause?: { batch: string; pausedAt: Date };
+};
+export type TrackingMaintenanceDocument = {
+  _id: 'global'; enabled: boolean; allowedAccountId: string; batch: string; updatedAt: Date; version?: number;
 };
 export type RateEventDocument = {
   _id: string; userId: string; chain: 'solana'; txHash: string; slot: number; observedAt: Date;
@@ -198,6 +202,7 @@ export type Collections = {
   stakeFastChallenges: Collection<StakeFastChallengeDocument>;
   stakeFastWallets: Collection<StakeFastWalletDocument>;
   trackingStates: Collection<TrackingStateDocument>;
+  trackingMaintenance: Collection<TrackingMaintenanceDocument>;
   rateEvents: Collection<RateEventDocument>;
   paymentOrders: Collection<PaymentOrderDocument>;
   billingSupport: Collection<BillingSupportDocument>;
@@ -237,6 +242,7 @@ function databaseCollections(database: Db): Collections {
     stakeFastChallenges: database.collection<StakeFastChallengeDocument>('stakefast_challenges'),
     stakeFastWallets: database.collection<StakeFastWalletDocument>('stakefast_wallets'),
     trackingStates: database.collection<TrackingStateDocument>('tracking_states'),
+    trackingMaintenance: database.collection<TrackingMaintenanceDocument>('tracking_maintenance'),
     rateEvents: database.collection<RateEventDocument>('rate_events'),
     paymentOrders: database.collection<PaymentOrderDocument>('payment_orders'),
     billingSupport: database.collection<BillingSupportDocument>('billing_support'),
@@ -302,6 +308,7 @@ async function ensureIndexes(database: Db) {
     db.stakeFastChallenges.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     db.stakeFastWallets.createIndex({ userId: 1 }),
     db.trackingStates.createIndex({ cooldownUntil: 1 }),
+    db.trackingStates.createIndex({ 'creditConservationPause.batch': 1 }, { partialFilterExpression: { 'creditConservationPause.batch': { $type: 'string' } } }),
     db.rateEvents.createIndex({ userId: 1, chain: 1, txHash: 1 }, { unique: true }),
     db.rateEvents.createIndex({ userId: 1, observedAt: -1 }),
     db.paymentOrders.createIndex({ provider: 1, paymentId: 1 }, { unique: true, partialFilterExpression: { paymentId: { $type: 'string' } } }),
