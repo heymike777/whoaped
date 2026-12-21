@@ -5,6 +5,7 @@ import { mergePaidAccess, premiumAccess } from './premium-access.js';
 import { getTrackingStatus, mergeAccountRateLimits } from './rate-limits.js';
 import { collections, withDatabaseTransaction, type Collections } from '../db.js';
 import { telegramChatOwnerFilter } from './telegram-chat-owner.js';
+import { pauseNewAccountForMaintenance } from './tracking-maintenance.js';
 
 export class AccountLinkError extends Error {}
 export class AccountUnavailableError extends Error {}
@@ -29,7 +30,9 @@ export async function lockAccount(db: Collections, session: ClientSession, accou
   if (!accountId.startsWith('telegram:') || !await db.telegramChats.findOne({
     _id: accountId.slice(9), $or: [{ userId: accountId }, { userId: { $exists: false } }],
   }, { session })) return false;
-  await db.users.updateOne({ _id: accountId }, { $inc: { writeVersion: 1 }, $setOnInsert: { createdAt: new Date() } }, { session, upsert: true });
+  const now = new Date();
+  const created = await db.users.updateOne({ _id: accountId }, { $inc: { writeVersion: 1 }, $setOnInsert: { createdAt: now } }, { session, upsert: true });
+  if (created.upsertedCount) await pauseNewAccountForMaintenance(db, session, accountId, now);
   return true;
 }
 
@@ -120,7 +123,8 @@ export async function confirmTelegramLink(token: string, chatId: string, usernam
     const otherChat = await db.telegramChats.findOne(telegramChatOwnerFilter(sourceId), options);
     if (otherChat && otherChat._id !== chatId) throw new AccountLinkError('This app account is connected to another Telegram account.');
     const now = new Date();
-    await db.users.updateOne({ _id: targetId }, { $inc: { writeVersion: 1 }, $setOnInsert: { createdAt: now } }, { ...options, upsert: true });
+    const created = await db.users.updateOne({ _id: targetId }, { $inc: { writeVersion: 1 }, $setOnInsert: { createdAt: now } }, { ...options, upsert: true });
+    if (created.upsertedCount) await pauseNewAccountForMaintenance(db, session, targetId, now);
     if (sourceId !== targetId) await mergeAccountData(db, session, sourceId, targetId, now);
     await db.telegramChats.updateOne({ _id: chatId }, {
       $set: { userId: targetId, linkedAt: chat?.linkedAt ?? now, ...(username ? { username } : {}) },

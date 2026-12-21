@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ aggregate: vi.fn(), next: vi.fn(), hasDatabase: vi.fn(() => true) }));
+const mocks = vi.hoisted(() => ({ aggregate: vi.fn(), next: vi.fn(), hasDatabase: vi.fn(() => true), maintenance: vi.fn() }));
 
 vi.mock('../db.js', () => ({
   hasDatabase: mocks.hasDatabase,
   collections: async () => ({
     wallets: { aggregate: mocks.aggregate },
     trackingStates: { collectionName: 'tracking_states' },
+    trackingMaintenance: { findOne: mocks.maintenance },
   }),
 }));
 
@@ -17,6 +18,15 @@ beforeEach(() => {
   vi.setSystemTime(new Date('2026-11-20T12:00:00Z'));
   mocks.aggregate.mockReturnValue({ next: mocks.next });
   mocks.hasDatabase.mockReturnValue(true);
+  mocks.maintenance.mockResolvedValue(null);
+});
+
+it('counts only the allowed account during tracking maintenance', async () => {
+  mocks.maintenance.mockResolvedValue({ enabled: true, allowedAccountId: 'owner' });
+  mocks.next.mockResolvedValueOnce({ uniqueWalletsTracked: 2 });
+  const { getPublicWalletStats } = await import('../services/public-stats.js');
+  expect(await getPublicWalletStats()).toMatchObject({ uniqueWalletsTracked: 2 });
+  expect(mocks.aggregate.mock.calls[0][0][0]).toMatchObject({ $match: { userId: 'owner' } });
 });
 
 afterEach(() => vi.useRealTimers());
