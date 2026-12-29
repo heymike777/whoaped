@@ -30,8 +30,8 @@ beforeEach(async () => {
   await db.telegramChats.insertOne({ _id: '123', userId: user, createdAt: now });
   await db.deviceTokens.insertOne({ _id: 'phone', userId: user, token: 'push', platform: 'ios', createdAt: now, lastSeenAt: now });
   await db.wallets.insertMany([
-    { _id: 'shared-u', userId: user, address, name: 'Shared', chain: 'solana', status: 'active', createdAt: new Date(0), deletedAt: null },
-    { _id: 'exclusive-u', userId: user, address: exclusive, name: 'Exclusive', chain: 'solana', status: 'active', createdAt: new Date(0), deletedAt: null },
+    { _id: 'shared-u', userId: user, address, name: 'Shared', chain: 'solana', watchCheckedAt: now, status: 'active', createdAt: new Date(0), deletedAt: null },
+    { _id: 'exclusive-u', userId: user, address: exclusive, name: 'Exclusive', chain: 'solana', watchCheckedAt: now, status: 'active', createdAt: new Date(0), deletedAt: null },
   ]);
 });
 async function seed(count: number, owner = user, age = 0, spacing = 0, prefix = 'tx') {
@@ -42,6 +42,32 @@ async function seed(count: number, owner = user, age = 0, spacing = 0, prefix = 
 }
 
 describe('per-account transaction limits', () => {
+  it('screens legacy watches, quarantines every copy and rechecks without pausing accounts', async () => {
+    const guard = await import('../services/watch-guard.js');
+    await db.wallets.updateMany({}, { $unset: { watchCheckedAt: '' } });
+    await db.wallets.insertOne({ _id: 'copy', userId: other, name: 'Shared', address, chain: 'solana', status: 'syncing', createdAt: now });
+    expect((await quota.eligibleSubscriptionPlan()).addresses).toEqual([]);
+    vi.mocked(fetch).mockImplementation(async (_, init) => {
+      const { method, params } = JSON.parse(String(init?.body));
+      const result = method === 'getMultipleAccounts' ? { value: params[0].map((a: string) => a === exclusive
+        ? { owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', executable: false, data: [Buffer.alloc(82).toString('base64'), 'base64'] }
+        : null) } : [];
+      return Response.json({ result });
+    });
+    await guard.screenWalletBatch();
+    expect((await quota.eligibleSubscriptionPlan()).addresses).toEqual([address]);
+    expect(await db.wallets.countDocuments({ watchGuard: 'mint' })).toBe(1);
+    await guard.quarantineHotAddresses([address]);
+    expect(await db.wallets.countDocuments({ watchGuard: 'busy' })).toBe(2);
+    expect((await guard.inspectNewWatches([address])).get(address)).toBe('busy');
+    expect(await db.trackingStates.countDocuments({ paused: true })).toBe(0);
+    await guard.screenWalletBatch();
+    expect((await quota.eligibleSubscriptionPlan()).addresses).toEqual([]);
+    await guard.screenWalletBatch(new Date(+now + 3_700_000));
+    expect((await quota.eligibleSubscriptionPlan()).addresses).toEqual([address]);
+    expect(await db.wallets.countDocuments({ status: 'active' })).toBe(2);
+    expect(await db.wallets.countDocuments({ watchGuard: 'mint' })).toBe(1);
+  });
   it('prices a fresh undated live transfer across Activity, push and Telegram without repricing history', async () => {
     const sol = 'So11111111111111111111111111111111111111112';
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({ [sol]: { usdPrice: 100 } }), {
@@ -202,7 +228,7 @@ describe('per-account transaction limits', () => {
     expect(pushes.map(job => job._id)).toEqual([first?._id]);
   });
   it('keeps a shared address for another account, but never ingests the paused account', async () => {
-    await db.wallets.insertOne({ _id: 'shared-other', userId: other, address, name: 'Other', chain: 'solana', status: 'active', createdAt: new Date(0), deletedAt: null });
+    await db.wallets.insertOne({ _id: 'shared-other', userId: other, address, name: 'Other', chain: 'solana', watchCheckedAt: now, status: 'active', createdAt: new Date(0), deletedAt: null });
     await seed(20); await quota.admitAccountTransaction(user, 'over-limit', 500, now);
     expect((await quota.eligibleSubscriptionPlan()).addresses).toEqual([address]);
     await ingest({ signature: 'shared-new', slot: 501, accountKeys: [address], nativeTransfers: [{ fromUserAccount: address, toUserAccount: 'receiver', amount: 1_000_000_000 }] }, { provider: 'helius-parsed-stream' });
@@ -295,8 +321,8 @@ describe('per-account transaction limits', () => {
     }
     const newAddress = 'new-only';
     await db.wallets.insertMany([
-      { _id: 'new-mobile', userId: mobile.userId, address: newAddress, name: 'New', chain: 'solana', status: 'active', createdAt: now },
-      { _id: 'new-telegram', userId: 'telegram:456', address, name: 'Shared', chain: 'solana', status: 'active', createdAt: now },
+      { _id: 'new-mobile', userId: mobile.userId, address: newAddress, name: 'New', chain: 'solana', watchCheckedAt: now, status: 'active', createdAt: now },
+      { _id: 'new-telegram', userId: 'telegram:456', address, name: 'Shared', chain: 'solana', watchCheckedAt: now, status: 'active', createdAt: now },
     ]);
     expect((await quota.eligibleSubscriptionPlan(now)).addresses).toEqual([exclusive, address]);
     expect(fetch).not.toHaveBeenCalled();
@@ -317,7 +343,7 @@ describe('per-account transaction limits', () => {
     await maintenance.setTrackingMaintenance(true, user, now);
     await quota.setAccountTrackingPaused(other, false, now);
     await db.trackingStates.deleteOne({ _id: other });
-    const wallet = { _id: 'other-exclusive', userId: other, name: 'New', address: 'new-only', chain: 'solana' as const, status: 'active' as const, createdAt: now };
+    const wallet = { _id: 'other-exclusive', userId: other, name: 'New', address: 'new-only', chain: 'solana' as const, watchCheckedAt: now, status: 'active' as const, createdAt: now };
     await db.wallets.insertOne(wallet);
     expect((await quota.eligibleSubscriptionPlan(now)).addresses).not.toContain(wallet.address);
     expect(await quota.walletTrackingEligible(wallet, 123)).toBe(false);

@@ -133,7 +133,8 @@ export async function eligibleSubscriptionPlan(now = new Date()) {
   const db = await collections();
   const mode = await trackingMaintenance(db);
   const wallets = await db.wallets.find<Pick<WalletDocument, 'userId' | 'address'>>(
-    { chain: 'solana', deletedAt: null, status: { $ne: 'error' }, ...(mode ? { userId: mode.allowedAccountId } : {}) },
+    { chain: 'solana', deletedAt: null, status: 'active', watchCheckedAt: { $type: 'date' },
+      ...(mode ? { userId: mode.allowedAccountId } : {}) },
     { projection: { _id: 0, userId: 1, address: 1 } },
   ).toArray();
   const owners = [...new Set(wallets.map(w => w.userId))];

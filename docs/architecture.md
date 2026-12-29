@@ -29,6 +29,12 @@ The mobile contract only knows `Wallet`, `Activity`, and `Chain`. Provider paylo
 
 The foreground Activity feed is event-driven rather than polled. Each API instance watches new transaction inserts and fans an activity only to WebSocket clients authenticated for that transaction's user. The app reconciles once after connecting or returning to the foreground to cover disconnect gaps. FCM handles background notification delivery and also triggers a silent reconciliation when a notification is received or opened. Only an explicit user pull displays the native refresh indicator.
 
+## Per-address protection
+
+Only active, screened addresses enter Parsed Streams. Solana RPC checks the owning program and mint layout (including Token-2022 extensions), rejects executable programs, and samples up to 100 recent signatures for burst detection. No historical transactions are imported. New watches that cannot be verified remain syncing; Telegram bulk adds finish screening asynchronously. The worker screens legacy rows in batches of 20, retries inconclusive checks after one minute and periodically checks previously cleared watches after six hours.
+
+The worker counts deliveries before queueing, spam filtering or dropping failed transactions. At 20 deliveries in five seconds, 100 in one minute or 600 in one hour, all watches of that address are excluded for one hour. Re-admission requires another successful RPC check. Counters survive socket changes in memory; the pause is stored on the wallet documents across restarts. Other wallets are subject only to their own checks and the existing per-account limits. No global credit ceiling is implied.
+
 ## Public tracking count
 
 `GET /public/stats` needs no session and returns only `uniqueWalletsTracked` and `asOf` (an ISO 8601 UTC timestamp). The count deduplicates by Solana wallet address across the mobile app and Telegram. An address counts if at least one non-deleted, active watch belongs to an account that is not paused, in cooldown, or waiting to resume. Discovery profiles and protocol position addresses are not counted unless the address was explicitly added as an eligible wallet watch.

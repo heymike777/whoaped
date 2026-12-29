@@ -32,6 +32,7 @@ import { getDiscoveryCatalog } from './services/kolscan-discovery.js';
 import { searchDiscoveryProfiles } from './services/discovery-search.js';
 import { getPublicWalletStats, PUBLIC_STATS_RETRY_SECONDS, PUBLIC_STATS_TTL_SECONDS } from './services/public-stats.js';
 import { trackingHealth } from './services/stream-health-monitor.js';
+import { guardText, inspectNewWatches, newWatch } from './services/watch-guard.js';
 
 const walletSchema = z.object({
   name: z.string().trim().min(2).max(40),
@@ -339,6 +340,7 @@ app.get('/v1/wallets', async (context) => {
     address: wallet.address,
     chain: wallet.chain,
     status: wallet.status,
+    ...(wallet.watchGuard ? { syncError: wallet.syncError, retryAt: wallet.watchRetryAt } : {}),
     createdAt: wallet.createdAt,
     transactionCount24h: countByWallet.get(wallet._id) ?? 0,
   }));
@@ -349,6 +351,11 @@ app.post('/v1/wallets', async (context) => {
   const parsed = walletSchema.safeParse(await context.req.json().catch(() => null));
   if (!parsed.success) return context.json({ error: parsed.error.issues[0]?.message ?? 'Invalid wallet.' }, 400);
 
+  const verdict = (await inspectNewWatches([parsed.data.address])).get(parsed.data.address)!;
+  if (verdict !== 'ok' && verdict !== 'pending') {
+    return context.json({ error: verdict === 'busy' ? 'This address is too active. Try again in an hour.' : guardText[verdict] }, 400);
+  }
+  const watch = newWatch(verdict);
   const walletId = randomUUID();
   const createdAt = new Date();
   try {
@@ -359,7 +366,7 @@ app.post('/v1/wallets', async (context) => {
         name: parsed.data.name,
         address: parsed.data.address,
         chain: parsed.data.chain,
-        status: 'active',
+        ...watch,
         createdAt,
         deletedAt: null,
       }, { session });
@@ -371,7 +378,7 @@ app.post('/v1/wallets', async (context) => {
     throw error;
   }
   return context.json({
-    id: walletId, ...parsed.data, status: 'active', transactionCount24h: 0, createdAt,
+    id: walletId, ...parsed.data, status: watch.status, transactionCount24h: 0, createdAt,
   }, 201);
 });
 

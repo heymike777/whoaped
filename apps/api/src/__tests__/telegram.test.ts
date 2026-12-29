@@ -68,7 +68,7 @@ describe('Telegram tracker', () => {
     mocks.walletFind.mockResolvedValue(null);
     await handleTelegramUpdate({ update_id: 5, callback_query: callback });
     expect(mocks.walletUpdate).toHaveBeenLastCalledWith({ _id: `tg:discovery:123:5:${address}` }, { $setOnInsert: expect.objectContaining({ deletedAt: null }) }, expect.objectContaining({ upsert: true }));
-    expect(JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string).text).toContain('Tracking enabled');
+    expect(JSON.parse(vi.mocked(fetch).mock.calls.at(-1)![1]!.body as string).text).toContain('verification pending');
   });
   it('does not describe liquidity fees as creator fees', () => {
     const { text } = telegramGroupNotification([{ wallet, activities: [{ ...activity, kind: 'claim',
@@ -255,7 +255,7 @@ describe('Telegram tracker', () => {
   });
   it('adds wallets under the Telegram owner using stable command IDs', async () => {
     await handleTelegramUpdate(update(`/add ${address} Whale`));
-    expect(mocks.walletUpdate).toHaveBeenCalledWith({ _id: 'tg:123:1:0' }, { $setOnInsert: expect.objectContaining({ userId: 'telegram:123', address, name: 'Whale', status: 'active' }) }, { upsert: true });
+    expect(mocks.walletUpdate).toHaveBeenCalledWith({ _id: 'tg:123:1:0' }, { $setOnInsert: expect.objectContaining({ userId: 'telegram:123', address, name: 'Whale', status: 'syncing' }) }, { upsert: true });
     expect(mocks.analyticsUpdate).toHaveBeenCalledWith({ _id: '1:wallet_added:0' }, expect.anything(), { upsert: true });
   });
   it('scopes removal to the current owner', async () => {

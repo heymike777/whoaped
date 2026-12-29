@@ -45,6 +45,9 @@ export type WalletDocument = {
   chain: ChainId;
   status: 'syncing' | 'active' | 'error';
   syncError?: string;
+  watchGuard?: 'mint' | 'program' | 'busy' | 'invalid';
+  watchCheckedAt?: Date;
+  watchRetryAt?: Date;
   createdAt: Date;
   deletedAt?: Date | null;
   mergedIntoWalletId?: string;
