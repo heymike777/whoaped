@@ -1,3 +1,4 @@
+import { mainnetRpc, mainnetRpcAvailable, portfolioOptions } from './mainnet-rpc.js';
 import type { Collections, PortfolioHolding, PortfolioSnapshotDocument, PortfolioWallet, WalletDocument } from '../db.js';
 import { withAccountMutation } from './accounts.js';
 
@@ -16,7 +17,7 @@ type DasAsset = { id?: string; interface?: string; token_info?: { balance?: numb
 type DasResponse = { result?: { items?: DasAsset[]; nativeBalance?: { lamports?: number | string; price_per_sol?: number } }; error?: { message?: string } };
 type JupiterToken = { id?: string; symbol?: string; verification?: string; usdPrice?: number };
 type JupiterPrice = { usdPrice?: number; confidenceLevel?: string } | null;
-type RawWallet = { wallet: WalletDocument; amounts: Map<string, number>; heliusPrices: Map<string, number>; incomplete: boolean; error: boolean };
+type RawWallet = { wallet: WalletDocument; amounts: Map<string, number>; dasPrices: Map<string, number>; incomplete: boolean; error: boolean };
 let nextKeylessJupiterRequestAt = 0;
 
 async function waitForKeylessJupiterSlot() {
@@ -52,11 +53,12 @@ export function addDasBalances(amounts: Map<string, number>, result: NonNullable
   }
 }
 
-async function jsonRequest<T>(url: string, init: RequestInit, label: string, beforeAttempt?: () => Promise<void>): Promise<T> {
+async function jsonRequest<T>(url: string | null, init: RequestInit, label: string, beforeAttempt?: () => Promise<void>): Promise<T> {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await beforeAttempt?.();
-      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(8_000) });
+      const request = { ...init, signal: AbortSignal.timeout(8_000) };
+      const response = url === null ? await mainnetRpc(request) : await fetch(url, request);
       if (response.ok) return await response.json() as T;
       if (![429, 500, 502, 503, 504].includes(response.status) || attempt === 2) throw new Error(`${label} HTTP ${response.status}`);
     } catch (error) {
@@ -72,26 +74,27 @@ function jupiterRequest<T>(url: string, key: string | undefined, label: string):
     key ? undefined : waitForKeylessJupiterSlot);
 }
 
-async function fetchWallet(wallet: WalletDocument, heliusKey: string): Promise<RawWallet> {
+async function fetchWallet(wallet: WalletDocument): Promise<RawWallet> {
   const amounts = new Map<string, number>();
-  const heliusPrices = new Map<string, number>();
+  const dasPrices = new Map<string, number>();
   try {
     for (let page = 1; page <= MAX_DAS_PAGES; page++) {
-      const body = await jsonRequest<DasResponse>(`https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(heliusKey)}`, {
+      const body = await jsonRequest<DasResponse>(null, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: `portfolio-${page}`, method: 'getAssetsByOwner', params: {
           ownerAddress: wallet.address, page, limit: DAS_PAGE_SIZE,
-          displayOptions: { showFungible: true, showNativeBalance: true },
+          ...portfolioOptions(),
         } }),
-      }, 'Helius DAS');
-      if (body.error || !body.result?.items) throw new Error(body.error?.message ?? 'Helius DAS returned no assets');
-      addDasBalances(amounts, body.result, page === 1, heliusPrices);
-      if (body.result.items.length < DAS_PAGE_SIZE) return { wallet, amounts, heliusPrices, incomplete: false, error: false };
+      }, 'Solana DAS');
+      if (body.error || !body.result?.items) throw new Error(body.error?.message ?? 'Solana DAS returned no assets');
+      if (page === 1 && body.result.nativeBalance?.lamports == null) throw new Error('Missing SOL balance');
+      addDasBalances(amounts, body.result, page === 1, dasPrices);
+      if (body.result.items.length < DAS_PAGE_SIZE) return { wallet, amounts, dasPrices, incomplete: false, error: false };
     }
-    return { wallet, amounts, heliusPrices, incomplete: true, error: false };
+    return { wallet, amounts, dasPrices, incomplete: true, error: false };
   } catch (error) {
     console.warn('Portfolio wallet fetch failed', { walletId: wallet._id, error: String(error) });
-    return { wallet, amounts: new Map(), heliusPrices: new Map(), incomplete: true, error: true };
+    return { wallet, amounts: new Map(), dasPrices: new Map(), incomplete: true, error: true };
   }
 }
 
@@ -139,25 +142,24 @@ export async function getPortfolioSnapshot(db: Collections, userId: string, refr
     if (cached && cached.walletIds.length === walletIds.length && cached.walletIds.every((id, index) => id === walletIds[index])) return cached;
   }
   if (!wallets.length) return { _id: userId, walletIds, wallets: [], createdAt: new Date(), expiresAt: new Date(Date.now() + SNAPSHOT_MS), incomplete: false };
-  const heliusKey = process.env.HELIUS_API_KEY;
   const jupiterKey = process.env.JUPITER_API_KEY && process.env.JUPITER_API_KEY !== 'SET_IN_DIGITALOCEAN'
     ? process.env.JUPITER_API_KEY : undefined;
-  if (!heliusKey) throw new Error('Portfolio requires HELIUS_API_KEY');
+  if (!mainnetRpcAvailable()) throw new Error('Portfolio requires a Solana RPC provider');
 
-  const raw = await limitedMap(wallets, 4, wallet => fetchWallet(wallet, heliusKey));
-  if (raw.every(row => row.error)) throw new Error('Helius could not load any tracked wallet');
+  const raw = await limitedMap(wallets, 4, fetchWallet);
+  if (raw.every(row => row.error)) throw new Error('Could not load any tracked wallet');
   const allMints = [...new Set(raw.flatMap(row => [...row.amounts.keys()]))];
   const selected = [SOL, USDC, ...allMints.filter(mint => mint !== SOL && mint !== USDC)].slice(0, MAX_JUPITER_MINTS);
   const [metadata, prices] = await Promise.all([jupiterMetadata(selected, jupiterKey), jupiterKey ? jupiterPrices(selected, jupiterKey) : Promise.resolve(new Map<string, number>())]);
   metadata.set(SOL, { symbol: 'SOL', usdPrice: metadata.get(SOL)?.usdPrice });
   metadata.set(USDC, { symbol: 'USDC', usdPrice: metadata.get(USDC)?.usdPrice });
-  const mapped: PortfolioWallet[] = raw.map(({ wallet, amounts, heliusPrices, incomplete, error }) => ({
+  const mapped: PortfolioWallet[] = raw.map(({ wallet, amounts, dasPrices, incomplete, error }) => ({
     id: wallet._id, name: wallet.name, address: wallet.address, error,
     incomplete: incomplete || allMints.length > MAX_JUPITER_MINTS,
     holdings: [...amounts].flatMap(([mint, amount]): PortfolioHolding[] => {
       const token = metadata.get(mint);
       if (!token) return [];
-      const price = prices.get(mint) ?? token.usdPrice ?? heliusPrices.get(mint);
+      const price = prices.get(mint) ?? token.usdPrice ?? dasPrices.get(mint);
       return [{ mint, symbol: token.symbol, amount, usdValue: price == null ? null : amount * price }];
     }),
   }));

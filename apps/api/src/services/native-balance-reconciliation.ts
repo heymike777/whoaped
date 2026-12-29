@@ -1,3 +1,4 @@
+import { mainnetRpc, mainnetRpcAvailable } from './mainnet-rpc.js';
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 
 type RpcTransaction = {
@@ -45,12 +46,11 @@ export async function reconcileNativeBalanceChanges(
   const missing = [...new Set(watchedAddresses)].filter((address) => needsNativeReconciliation(transaction, address));
   if (!missing.length) return transaction;
 
-  const apiKey = process.env.HELIUS_API_KEY;
-  if (!apiKey) return transaction;
+  if (!mainnetRpcAvailable()) return transaction;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const response = await fetch(`https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(apiKey)}`, {
+      const response = await mainnetRpc({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

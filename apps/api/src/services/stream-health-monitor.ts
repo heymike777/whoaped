@@ -6,7 +6,6 @@ const MONITOR_ID = 'parsed-stream-monitor';
 export const WORKER_HEARTBEAT_MS = 15_000;
 const WORKER_STALE_MS = 90_000;
 const OUTAGE_GRACE_MS = 90_000;
-const RECOVERY_GRACE_MS = 15 * 60_000;
 const LIVE_FRAME_STALE_MINUTES = 60;
 const LIVE_FRAME_STALE_MS = LIVE_FRAME_STALE_MINUTES * 60_000;
 const ALERT_INTERVAL_MS = 60 * 60_000;
@@ -27,13 +26,13 @@ async function healthCollection() {
   return (await getDatabase()).collection<Heartbeat>('stream_health');
 }
 
-export async function publishWorkerHeartbeat(healthy: boolean, recovering: boolean, now = new Date(),
+export async function publishWorkerHeartbeat(healthy: boolean, now = new Date(),
   activity?: Pick<Heartbeat, 'watchedAddresses' | 'lastLiveFrameAt'>) {
   const health = await healthCollection();
-  await health.updateOne({ _id: WORKER_ID }, { $set: { updatedAt: now, healthy, recovering, ...activity } }, { upsert: true });
+  await health.updateOne({ _id: WORKER_ID }, { $set: { updatedAt: now, healthy, recovering: false, ...activity } }, { upsert: true });
 }
 
-export function evaluateWorkerHeartbeat(row: Pick<Heartbeat, 'updatedAt' | 'healthy' | 'recovering' | 'watchedAddresses' | 'lastLiveFrameAt'> | null, now = new Date()) {
+export function evaluateWorkerHeartbeat(row: Pick<Heartbeat, 'updatedAt' | 'healthy' | 'watchedAddresses' | 'lastLiveFrameAt'> | null, now = new Date()) {
   if (!row || now.getTime() - row.updatedAt.getTime() >= WORKER_STALE_MS) {
     return { ok: false, state: 'worker_unreachable' as const };
   }
@@ -42,7 +41,7 @@ export function evaluateWorkerHeartbeat(row: Pick<Heartbeat, 'updatedAt' | 'heal
     && now.getTime() - row.lastLiveFrameAt.getTime() >= LIVE_FRAME_STALE_MS) {
     return { ok: false, state: 'no_live_frames' as const };
   }
-  return { ok: true, state: row.recovering ? 'recovering' as const : 'healthy' as const };
+  return { ok: true, state: 'healthy' as const };
 }
 
 export async function trackingHealth(now = new Date()) {
@@ -77,14 +76,13 @@ export async function checkTrackingMonitor(now = new Date()) {
     }, { returnDocument: 'before' });
     if (previous?.alertSent) {
       console.info('solana_tracking_monitor_recovered');
-      await sendAdminNotice('🟢 WhoAped tracking recovered. Live subscriptions and historical recovery are healthy again.');
+      await sendAdminNotice('🟢 WhoAped tracking recovered. Live subscriptions are healthy again. Transactions missed during the interruption are not replayed.');
     }
     return;
   }
   await health.updateOne({ _id: MONITOR_ID, unhealthySince: { $exists: false } }, { $set: { unhealthySince: now, updatedAt: now } });
   const monitor = await health.findOne({ _id: MONITOR_ID });
-  const grace = status.state === 'recovering' ? RECOVERY_GRACE_MS : OUTAGE_GRACE_MS;
-  if (!monitor?.unhealthySince || +now - +monitor.unhealthySince < grace) return;
+  if (!monitor?.unhealthySince || +now - +monitor.unhealthySince < OUTAGE_GRACE_MS) return;
   // Atomic claim prevents duplicate alerts across an API rolling deployment.
   const claim = await health.findOneAndUpdate({
     _id: MONITOR_ID, unhealthySince: monitor.unhealthySince,
@@ -92,9 +90,7 @@ export async function checkTrackingMonitor(now = new Date()) {
   }, { $set: { lastAlertAt: now, updatedAt: now } }, { returnDocument: 'after' });
   if (!claim) return;
   console.warn('solana_tracking_monitor_unhealthy', { state: status.state });
-  const text = status.state === 'recovering'
-    ? '🟠 WhoAped incident: historical transaction recovery has been incomplete for more than 15 minutes. Live tracking is connected; history is still retrying.'
-    : status.state === 'no_live_frames'
+  const text = status.state === 'no_live_frames'
       ? `🟠 WhoAped warning: no live transaction frames arrived for more than ${LIVE_FRAME_STALE_MINUTES} minutes despite active subscriptions. This may indicate an upstream delivery outage. The watchdog is checking confirmed onchain activity.`
       : '🔴 WhoAped incident: wallet tracking is unhealthy or the stream worker is unreachable. The stream watchdog is retrying automatically. Check https://api.whoaped.com/health/tracking.';
   try {

@@ -36,7 +36,8 @@ Do not expose MongoDB publicly for the app. The backend creates all collections 
 Set these as **Encrypted** and **Run Time**:
 
 - [ ] `MONGODB_URI` — the MongoDB bindable URL described above.
-- [ ] `HELIUS_API_KEY` — the paid Helius project API key.
+- [ ] `HELIUS_API_KEY` — required for live Parsed Streams.
+- [ ] `ORBITFLARE_API_KEY` — optional encrypted app-level runtime secret for API and worker. Use an OrbitFlare Free mainnet license in API Key Only mode. Standard reads and DAS use Frankfurt over HTTPS with an x-api-key header. When unset or still a template placeholder, those reads use Helius. No automatic Helius retries on OrbitFlare errors. Budget: up to five requests/s per process; keep one worker and one API instance for the shared 10 RPS plan. Review limits before scaling.
 - [ ] `JUPITER_API_KEY` — optional but recommended for production pricing in transaction alerts and Telegram `/portfolio`. Without it, Jupiter's keyless tier has a lower quota; store a server key as a runtime secret in DigitalOcean when available.
 - [ ] `FIREBASE_SERVICE_ACCOUNT_BASE64` — Base64 encoding of the complete Firebase Admin service-account JSON.
 - [ ] `INTERNAL_JOB_SECRET` — a new unrelated long random secret.
@@ -51,8 +52,6 @@ MONGODB_DATABASE=whoaped
 HELIUS_PARSED_STREAM_URL=wss://beta.helius-rpc.com
 HELIUS_WALLET_REFRESH_MS=5000
 HELIUS_STREAM_PING_MS=240000
-HELIUS_BACKFILL_CONCURRENCY=4
-HELIUS_BACKFILL_MAX_PAGES=20
 FIREBASE_PROJECT_ID=whoaped
 CORS_ORIGIN=*
 ```
@@ -109,7 +108,7 @@ Every non-SOL, non-stable fungible token in a tracked activity gets external act
   connection to acknowledge its subscriptions, active WebSocket control traffic,
   and recent notification drain progress. The worker
   reconnects on lost acknowledgements, stale traffic, or confirmed activity missed by a
-  quiet stream. It keeps overlapping durable slots for history recovery.
+  quiet stream. It does not replay missed transactions. Old HELIUS_BACKFILL_* variables have no effect.
 - [ ] Independently monitor `https://api.whoaped.com/health/tracking` (HTTP 503 when
   tracking is unavailable, the worker heartbeat is stale, or a large watchlist has
   stopped receiving any live frames for an hour). The API also sends rate-limited outage/recovery
@@ -125,8 +124,7 @@ Every non-SOL, non-stable fungible token in a tracked activity gets external act
 The authenticated internal `POST /internal/tracking-maintenance` endpoint accepts
 `{"enabled":true,"allowedAccountId":"<canonical account ID>"}` or `{"enabled":false}`.
 It uses the existing internal job secret and requires no restart. Enabling keeps
-only the allowed account eligible for Helius subscriptions, live ingestion, and
-paid history requests. New mobile and Telegram accounts are automatically paused;
+only the allowed account eligible for Helius subscriptions and live ingestion. New mobile and Telegram accounts are automatically paused;
 wallets, account records, and transaction history are retained. The maintenance
 marker distinguishes temporary pauses from individual admin pauses. Disabling
 resumes only maintenance-paused accounts and establishes a fresh slot floor so
@@ -191,13 +189,13 @@ For StakeFast, deploy the web build and verify `https://whoaped.com/staking/`. S
 
 Mainnet withdrawals require the vendored StakeFast SDK 0.6.0 (10-byte instruction with a 50 bps limit and the mint's canonical fee token account). The API simulates the unsigned transaction and adds an integer-exact quote for the position used to prepare it. The staking page reviews that same transaction before handing it to the wallet. The 0.5% token fee applies only to withdrawal, not to requesting unstake. The StakeFast action fee is 0.002 SOL, separate from network fees and possible token account rent.
 
-The `/portfolio` command and inline Portfolio button need `HELIUS_API_KEY` on the backend. Helius supplies current SOL/SPL/Token-2022 balances and USD prices where available; Jupiter filters tokens to its catalogue and supplies prices when available. With `JUPITER_API_KEY`, the bot also queries Jupiter Price V3; without it, Jupiter token-search requests are paced for the slower keyless tier and Helius prices fill gaps. The bot keeps a two-minute portfolio snapshot so pagination does not reread every wallet. Missing prices are shown as unavailable and are excluded from the estimated USD total; partial wallet reads are explicitly marked.
+The `/portfolio` command and inline Portfolio button use the configured DAS provider. It supplies current SOL/SPL/Token-2022 balances and USD prices where available; Jupiter filters tokens to its catalogue and supplies prices when available. With `JUPITER_API_KEY`, the bot also queries Jupiter Price V3; without it, Jupiter token-search requests are paced for the slower keyless tier and DAS prices fill gaps. The bot keeps a two-minute portfolio snapshot so pagination does not reread every wallet. Missing prices are shown as unavailable and are excluded from the estimated USD total; partial wallet reads are explicitly marked.
 
 Transaction balance changes show an optional estimated USD equivalent in Telegram, mobile push previews, and Activity. The worker snapshots Jupiter Price V3 quotes for recently confirmed transactions, caches them briefly, and continues without USD if pricing is unavailable. Historical balances aren’t repriced using today’s prices.
 
 The webhook authenticates Telegram's secret header, validates updates, and durably queues commands in MongoDB before acknowledging them. The stream worker processes commands and notification jobs. Use `/add`, `/wallets`, and `/remove` in a private bot chat. Bare `/add` prompts for a multiline list of `ADDRESS Name` entries; bare `/remove` prompts for a multiline list of addresses (optional names are accepted). Lists can also follow the command directly. Conversation mode persists in MongoDB across worker restarts; `/cancel` exits it. Invalid rows are reported individually. Wallet lists include remove buttons. Each detected transaction is delivered automatically as a chat message; there is no history command. Telegram wallets use a separate `telegram:<chatId>` owner and do not expose mobile wallets. Maximum: 200 wallets per chat, added in batches of up to 100 per message.
 
-Each observed signature produces one durable notification job per tracked wallet, including failed and unclassified transactions (mobile filtering stays independent). Token buttons use the existing `TOKEN_ACTION_CONFIG_BASE64` / `TOKEN_ACTION_CONFIG_JSON` referral destinations. Removed wallets and blocked chats stop receiving pending alerts. Delivery is at least once: a crash after Telegram accepts a message but before MongoDB acknowledges it can cause a duplicate. Temporary errors and HTTP 429 are retried; terminal 400/403 errors are recorded. Delivery records remain stored after wallet removal. Existing Parsed Events backfill covers stream disconnects, within its configured page limit and upstream parser coverage; this is not a complete historical blockchain archive.
+Each observed signature produces one durable notification job per tracked wallet, including failed and unclassified transactions (mobile filtering stays independent). Token buttons use the existing `TOKEN_ACTION_CONFIG_BASE64` / `TOKEN_ACTION_CONFIG_JSON` referral destinations. Removed wallets and blocked chats stop receiving pending alerts. Delivery is at least once: a crash after Telegram accepts a message but before MongoDB acknowledges it can cause a duplicate. Temporary errors and HTTP 429 are retried; terminal 400/403 errors are recorded. Delivery records remain stored after wallet removal. Transactions missed during disconnects are not backfilled.
 
 Acceptance: open the bot, add a wallet, verify wallet listing and removal, and confirm an actual on-chain transaction arrives with working token links. A healthy API and successful webhook registration alone do not verify Telegram delivery.
 
@@ -215,12 +213,12 @@ Run `npm test` in `apps/api` for transaction/rollback/concurrency tests on an ep
 
 ### Free account transaction limits and tracking pauses
 
-Every canonical account has rolling limits of **20 unique transactions per 60 seconds**, **100 per 60 minutes**, and **300 per 24 hours**, summed across all its wallets and delivery channels. Failed and unclassified transactions count because they still consume upstream traffic. Retries, stream/backfill overlap and a signature touching several wallets count once. The first transaction beyond any limit is rejected before normalization or token metadata requests, and starts cooldown until all exhausted windows have room for another transaction. No premium exceptions, purchase flow or client-supplied policy overrides are enabled.
+Every canonical account has rolling limits of **20 unique transactions per 60 seconds**, **100 per 60 minutes**, and **300 per 24 hours**, summed across all its wallets and delivery channels. Failed and unclassified transactions count because they still consume upstream traffic. Retries and a signature touching several wallets count once. The first transaction beyond any limit is rejected before normalization or token metadata requests, and starts cooldown until all exhausted windows have room for another transaction. No premium exceptions, purchase flow or client-supplied policy overrides are enabled.
 
 Counters, signature receipts and cooldown state live in MongoDB. Admission uses the existing per-account transaction lock, so multiple stream connections, process restarts and account linking cannot reset or exceed the budget. Account merges combine usage, deduplicate shared signatures and retain the stronger pause; combining two budgets can itself start cooldown. A durable account notification is created atomically with cooldown and delivered through Telegram and all enabled mobile push devices. Telegram account notices have priority over queued transaction alerts. Already accepted transactions may still finish delivery after the notice.
 
-The worker excludes paused/cooling accounts when building its Helius Parsed Streams address set. A live limit violation triggers an immediate subscription refresh; administrative changes are picked up by the regular refresh (normally five seconds). Old sockets close and their queued frames are discarded. Shared addresses remain subscribed only while another non-paused account still needs them; the cooled account is excluded from admission. An already in-flight provider response cannot be refunded, but no further history pages are requested for an address without eligible owners.
+The worker excludes paused/cooling accounts when building its Helius Parsed Streams address set. A live limit violation triggers an immediate subscription refresh; administrative changes are picked up by the regular refresh (normally five seconds). Old sockets close and their queued frames are discarded. Shared addresses remain subscribed only while another non-paused account still needs them; the cooled account is excluded from admission.
 
-On expiry, subscriptions reopen automatically. The first provider ping establishes a new slot floor for the resumed account; transactions at or below that slot are ignored, including shared-address traffic and backfill. **The cooldown interval is intentionally not collected or backfilled.** Checkpoints are now per address, avoiding incorrect recovery after subscription groups change; existing connection checkpoints are migrated once at startup. Before each paid history request and each result, the backend rechecks account eligibility. New wallets added during a pause stay paused as part of their account.
+On expiry, subscriptions reopen automatically. The first provider ping establishes a new slot floor for the resumed account; transactions at or below that slot are ignored, including shared-address traffic. **The cooldown interval is intentionally not collected or backfilled.** New wallets added during a pause stay paused as part of their account.
 
 `GET /v1/account` includes tracking limits, cooldown deadline, manual pause and resumption state. Mobile Settings shows this status; foreground and background cooldown pushes explain when tracking resumes. Use `POST /internal/accounts/<canonical-or-previous-user-id>/tracking` with `Authorization: Bearer <INTERNAL_JOB_SECRET>` and JSON `{"paused":true}` to pause an account indefinitely, or `{"paused":false}` to release that manual pause. Releasing a manual pause does not reset usage or override an active quota cooldown. This administrative credential must never be shipped to clients.

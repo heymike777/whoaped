@@ -118,14 +118,10 @@ envs:
     value: "240000"
     scope: RUN_TIME
     type: GENERAL
-  - key: HELIUS_BACKFILL_CONCURRENCY
-    value: "4"
+  - key: ORBITFLARE_API_KEY
+    value: SET_IN_DIGITALOCEAN
     scope: RUN_TIME
-    type: GENERAL
-  - key: HELIUS_BACKFILL_MAX_PAGES
-    value: "20"
-    scope: RUN_TIME
-    type: GENERAL
+    type: SECRET
   - key: INTERNAL_JOB_SECRET
     value: SET_IN_DIGITALOCEAN
     scope: RUN_TIME

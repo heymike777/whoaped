@@ -23,7 +23,6 @@ export async function accountPolicy(userId: string, db?: Collections, session?: 
 }
 
 type SubscriptionState = Pick<TrackingStateDocument, 'paused' | 'resumePending' | 'cooldownUntil'>;
-type BackfillState = SubscriptionState & Pick<TrackingStateDocument, 'ignoreThroughSlot'>;
 const subscriptionStateFields = { paused: 1, resumePending: 1, cooldownUntil: 1 } as const;
 
 export function trackingBlocked(state: SubscriptionState | null | undefined, now = new Date()) {
@@ -174,27 +173,6 @@ export async function resumeAccountsAtSlot(addresses: string[], slot: number, no
       $set: { resumePending: false, updatedAt: now }, $max: { ignoreThroughSlot: slot },
     }, { session });
   }, () => undefined);
-}
-
-/** Re-evaluated before every paid history request, including each pagination page. */
-export async function backfillStartSlot(address: string, requestedFrom: number, toSlot: number, now = new Date()) {
-  const db = await collections();
-  const mode = await trackingMaintenance(db);
-  // Match by the wallet address index, then resolve each owner's state by _id
-  // inside the same command. An owner with no state still permits backfill.
-  const wallets = await db.wallets.aggregate<{ tracking: BackfillState[] }>([
-    { $match: { address, chain: 'solana', deletedAt: null, status: { $ne: 'error' }, ...(mode ? { userId: mode.allowedAccountId } : {}) } },
-    { $lookup: {
-      from: db.trackingStates.collectionName, localField: 'userId', foreignField: '_id', as: 'tracking',
-    } },
-    { $project: { _id: 0, 'tracking.paused': 1, 'tracking.resumePending': 1, 'tracking.cooldownUntil': 1, 'tracking.ignoreThroughSlot': 1 } },
-  ]).toArray();
-  let earliest = Infinity;
-  for (const { tracking: [state] } of wallets) {
-    if (trackingBlocked(state, now)) continue;
-    earliest = Math.min(earliest, Math.max(requestedFrom, (state?.ignoreThroughSlot ?? -1) + 1));
-  }
-  return earliest <= toSlot ? earliest : null;
 }
 
 export async function walletTrackingEligible(wallet: WalletDocument, slot: number, blockTime?: number | null) {

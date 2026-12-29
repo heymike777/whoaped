@@ -1,3 +1,4 @@
+import { mainnetRpc, mainnetRpcAvailable } from './mainnet-rpc.js';
 import type { NormalizedActivity } from '../chains/types.js';
 import { buildTokenActionLinks } from '../config/token-actions.js';
 import { collections, hasDatabase, type TokenMetadataDocument } from '../db.js';
@@ -71,15 +72,14 @@ async function fetchJupiterMetadata(mints: string[]) {
 }
 
 async function fetchOnchainMetadata(mints: string[]) {
-  const apiKey = process.env.HELIUS_API_KEY;
-  if (!apiKey || !mints.length) return new Map<string, TokenMetadata>();
-  const response = await fetch(`https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(apiKey)}`, {
+  if (!mainnetRpcAvailable() || !mints.length) return new Map<string, TokenMetadata>();
+  const response = await mainnetRpc({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 'whoaped-token-metadata', method: 'getAssetBatch', params: { ids: mints } }),
     signal: AbortSignal.timeout(4_000),
   });
-  if (!response.ok) throw new Error(`Helius DAS failed (${response.status})`);
+  if (!response.ok) throw new Error(`DAS failed (${response.status})`);
   const body = await response.json() as { result?: DasAsset[] };
   return new Map((body.result ?? []).flatMap((asset) => asset.id ? [[asset.id, {
     symbol: asset.token_info?.symbol ?? asset.content?.metadata?.symbol,

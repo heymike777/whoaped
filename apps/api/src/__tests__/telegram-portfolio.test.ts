@@ -92,15 +92,18 @@ describe('Telegram portfolio', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('marks failed wallet reads as partial instead of treating them as zero-valued', async () => {
+  it('uses OrbitFlare DAS options and marks failed wallet reads as partial instead of zero', async () => {
+    vi.stubEnv('ORBITFLARE_API_KEY', 'orbit-test');
     vi.stubEnv('HELIUS_API_KEY', 'helius-test'); vi.stubEnv('JUPITER_API_KEY', 'jupiter-test');
     const wallets = [wallet(0), wallet(1)];
     const db = { wallets: { find: () => ({ sort: () => ({ toArray: async () => wallets }) }) },
       portfolioSnapshots: { findOne: async () => null, replaceOne: async () => ({}) } } as unknown as Collections;
     vi.mocked(withAccountMutation).mockImplementation((userId, work) => work(db, undefined as never, userId));
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
-      if (url.includes('helius-rpc')) {
-        const owner = JSON.parse(String(init?.body)).params.ownerAddress;
+      if (url === 'https://fra.rpc.orbitflare.com') {
+        const { method, params } = JSON.parse(String(init?.body));
+        if (method !== 'getAssetsByOwner' || !params.options?.showNativeBalance || !params.options?.showFungible) throw new Error('Bad DAS params');
+        const owner = params.ownerAddress;
         return { ok: true, json: async () => owner === wallets[0].address
           ? { result: { nativeBalance: { lamports: 1_000_000_000 }, items: [] } }
           : { error: { message: 'unavailable' } } };
@@ -110,6 +113,7 @@ describe('Telegram portfolio', () => {
     }));
     const result = await getPortfolioSnapshot(db, 'telegram:123');
     expect(result.incomplete).toBe(true);
+    expect(result.wallets[0].holdings[0].amount).toBe(1);
     expect(result.wallets[1].error).toBe(true);
     expect(formatPortfolio(result, 'wallets').text).toContain('Partial data');
   });

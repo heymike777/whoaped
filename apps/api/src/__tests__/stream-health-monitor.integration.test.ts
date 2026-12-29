@@ -36,15 +36,13 @@ afterAll(async () => {
 });
 
 describe('independent tracking health monitor', () => {
-  it('distinguishes fresh healthy, recovering and stale worker heartbeats', async () => {
+  it('distinguishes fresh healthy and stale worker heartbeats', async () => {
     expect(await monitor.trackingHealth(start)).toEqual({ ok: false, state: 'worker_unreachable' });
-    await monitor.publishWorkerHeartbeat(true, false, start);
+    await monitor.publishWorkerHeartbeat(true, start);
     expect(await monitor.trackingHealth(time(89_000))).toEqual({ ok: true, state: 'healthy' });
     expect(await monitor.trackingHealth(time(90_000))).toEqual({ ok: false, state: 'worker_unreachable' });
-    await monitor.publishWorkerHeartbeat(false, false, time(100_000));
+    await monitor.publishWorkerHeartbeat(false, time(100_000));
     expect(await monitor.trackingHealth(time(100_000))).toEqual({ ok: false, state: 'tracking_unavailable' });
-    await monitor.publishWorkerHeartbeat(true, true, time(101_000));
-    expect(await monitor.trackingHealth(time(101_000))).toEqual({ ok: true, state: 'recovering' });
   });
 
   it('alerts only the pinned admin once per interval, and sends recovery only once', async () => {
@@ -57,41 +55,30 @@ describe('independent tracking health monitor', () => {
     }, 10_000);
     await monitor.checkTrackingMonitor(time(91_000));
     expect(notices.send).toHaveBeenCalledTimes(1);
-    await monitor.publishWorkerHeartbeat(true, false, time(92_000));
+    await monitor.publishWorkerHeartbeat(true, time(92_000));
     await monitor.checkTrackingMonitor(time(92_000));
     await monitor.checkTrackingMonitor(time(93_000));
     expect(notices.send).toHaveBeenCalledTimes(2);
     expect(notices.send.mock.lastCall?.[1].text).toContain('tracking recovered');
-  });
-
-  it('gives live backfill time to recover and warns if historical recovery stalls', async () => {
-    await monitor.publishWorkerHeartbeat(true, true, start);
-    await monitor.checkTrackingMonitor(start);
-    await monitor.publishWorkerHeartbeat(true, true, time(14 * 60_000));
-    await monitor.checkTrackingMonitor(time(14 * 60_000));
-    expect(notices.send).not.toHaveBeenCalled();
-    await monitor.publishWorkerHeartbeat(true, true, time(15 * 60_000));
-    await monitor.checkTrackingMonitor(time(15 * 60_000));
-    expect(notices.send).toHaveBeenCalledTimes(1);
-    expect(notices.send.mock.lastCall?.[1].text).toContain('historical transaction recovery');
+    expect(notices.send.mock.lastCall?.[1].text).toContain('not replayed');
   });
 
   it('allows a full hour of live stream inactivity before warning on a large watchlist', async () => {
     const hour = 60 * 60_000;
     for (const ms of [15 * 60_000, 30 * 60_000, hour - 1]) {
-      await monitor.publishWorkerHeartbeat(true, false, time(ms), { watchedAddresses: 100, lastLiveFrameAt: start });
+      await monitor.publishWorkerHeartbeat(true, time(ms), { watchedAddresses: 100, lastLiveFrameAt: start });
       expect(await monitor.trackingHealth(time(ms))).toEqual({ ok: true, state: 'healthy' });
       await monitor.checkTrackingMonitor(time(ms));
     }
     expect(notices.send).not.toHaveBeenCalled();
-    await monitor.publishWorkerHeartbeat(true, false, time(hour), { watchedAddresses: 100, lastLiveFrameAt: start });
+    await monitor.publishWorkerHeartbeat(true, time(hour), { watchedAddresses: 100, lastLiveFrameAt: start });
     expect(await monitor.trackingHealth(time(hour))).toEqual({ ok: false, state: 'no_live_frames' });
     await monitor.checkTrackingMonitor(time(hour));
-    await monitor.publishWorkerHeartbeat(true, false, time(hour + 90_000), { watchedAddresses: 100, lastLiveFrameAt: start });
+    await monitor.publishWorkerHeartbeat(true, time(hour + 90_000), { watchedAddresses: 100, lastLiveFrameAt: start });
     await monitor.checkTrackingMonitor(time(hour + 90_000));
     expect(notices.send).toHaveBeenCalledTimes(1);
     expect(notices.send.mock.lastCall?.[1].text).toContain('more than 60 minutes');
-    await monitor.publishWorkerHeartbeat(true, false, time(hour + 91_000), { watchedAddresses: 1, lastLiveFrameAt: start });
+    await monitor.publishWorkerHeartbeat(true, time(hour + 91_000), { watchedAddresses: 1, lastLiveFrameAt: start });
     expect(await monitor.trackingHealth(time(hour + 91_000))).toEqual({ ok: true, state: 'healthy' });
   });
 

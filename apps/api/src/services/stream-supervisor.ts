@@ -1,6 +1,5 @@
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
-import { collections } from '../db.js';
-import { backfillParsedEvents } from './parsed-events.js';
+import { mainnetRpc } from './mainnet-rpc.js';
 import {
   ADDRESSES_PER_CONNECTION,
   chunks,
@@ -30,7 +29,7 @@ export function parsedStreamUrl(configured = process.env.HELIUS_PARSED_STREAM_UR
 }
 const REFRESH_MS = positiveInteger(process.env.HELIUS_WALLET_REFRESH_MS, 5_000);
 const PING_MS = positiveInteger(process.env.HELIUS_STREAM_PING_MS, 240_000, 540_000);
-const RECOVERY_RETRY_MS = 30_000;
+const SLOT_RETRY_MS = 30_000;
 const SLOT_PING_GRACE_MS = 1_500;
 const SLOT_RPC_TIMEOUT_MS = 5_000;
 const SUBSCRIPTION_TIMEOUT_MS = 20_000;
@@ -38,18 +37,14 @@ const TRANSPORT_PING_MS = 15_000;
 const TRANSPORT_TIMEOUT_MS = 60_000;
 const PROCESSING_TIMEOUT_MS = 120_000;
 const DRAIN_TIMEOUT_MS = 5 * 60_000;
-const CHECKPOINT_INTERVAL_MS = 15_000;
 const QUIET_STREAM_PROBE_MS = 10 * 60_000;
-// Confirmed frames can arrive out of order. Replay the overlapping slots
-// inclusively on reconnect; never advance from an unrelated RPC getSlot.
-const CHECKPOINT_OVERLAP_SLOTS = 150;
+const PROBE_SLOT_GRACE = 150;
 
 type ConnectionHealth = {
   lastTransportAt: number;
   lastProgressAt: number;
   pending: number;
   acknowledged: boolean;
-  recovered: boolean;
 };
 
 type StreamValue = {
@@ -85,8 +80,8 @@ function pingSlot(result: unknown): number | null {
     : positiveSlot(result);
 }
 
-async function confirmedRpcSlot(apiKey: string, signal: AbortSignal): Promise<number> {
-  const response = await fetch(`https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(apiKey)}`, {
+async function confirmedRpcSlot(signal: AbortSignal): Promise<number> {
+  const response = await mainnetRpc({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getSlot', params: [{ commitment: 'confirmed' }] }),
@@ -100,9 +95,9 @@ async function confirmedRpcSlot(apiKey: string, signal: AbortSignal): Promise<nu
 }
 
 // On an apparently quiet connection, look for a newer confirmed signature for
-// one watched account. This is diagnostic only; it must never move checkpoints.
-async function newestAddressSlot(apiKey: string, address: string, signal: AbortSignal) {
-  const response = await fetch(`https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(apiKey)}`, {
+// one watched account. This only checks stream liveness; it never ingests older transactions.
+async function newestAddressSlot(address: string, signal: AbortSignal) {
+  const response = await mainnetRpc({
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getSignaturesForAddress',
       params: [address, { limit: 1, commitment: 'confirmed' }] }),
@@ -111,55 +106,6 @@ async function newestAddressSlot(apiKey: string, address: string, signal: AbortS
   if (!response.ok) return null;
   const payload = await response.json() as { result?: Array<{ slot?: number }> };
   return positiveSlot(payload.result?.[0]?.slot);
-}
-
-async function getCheckpoint(id: string) {
-  const db = await collections();
-  const row = await db.pipelineCheckpoints.findOne({ _id: id });
-  return row?.lastSlot ?? null;
-}
-
-async function saveCheckpoint(id: string, slot: number) {
-  const db = await collections();
-  await db.pipelineCheckpoints.updateOne(
-    { _id: id },
-    { $max: { lastSlot: slot }, $set: { updatedAt: new Date() } },
-    { upsert: true },
-  );
-}
-
-export const addressCheckpointId = (address: string) => `solana-parsed-address:${address}`;
-
-async function saveAddressCheckpoints(addresses: string[], slot: number) {
-  const db = await collections();
-  const updatedAt = new Date();
-  await db.pipelineCheckpoints.bulkWrite(addresses.map(address => ({
-    updateOne: {
-      filter: { _id: addressCheckpointId(address) },
-      update: { $max: { lastSlot: slot }, $set: { updatedAt } },
-      upsert: true,
-    },
-  })), { ordered: false });
-}
-
-export async function backfillTrackedAddresses(addresses: string[], currentSlot: number, onCooldown?: () => Promise<void>, shouldContinue: () => boolean = () => true, signal?: AbortSignal) {
-  const queue = [...addresses];
-  const concurrency = Math.min(positiveInteger(process.env.HELIUS_BACKFILL_CONCURRENCY, 4, 16), queue.length);
-  const results = await Promise.allSettled(Array.from({ length: concurrency }, async () => {
-    while (queue.length && shouldContinue()) {
-      const address = queue.shift();
-      if (!address) return;
-      const id = addressCheckpointId(address);
-      const previousSlot = await getCheckpoint(id);
-      if (shouldContinue() && previousSlot != null && currentSlot > previousSlot) {
-        await backfillParsedEvents(address, previousSlot, currentSlot, 20, { onCooldown, shouldContinue, signal });
-      }
-      if (shouldContinue()) await saveCheckpoint(id, currentSlot);
-    }
-  }));
-  // Wait for all lanes to finish before a retry can start new history requests.
-  const failure = results.find(result => result.status === 'rejected');
-  if (failure) throw failure.reason;
 }
 
 function streamTransaction(notification: StreamNotification): ParsedSolanaTransaction {
@@ -201,7 +147,6 @@ export class ParsedStreamSupervisor {
 
   async start() {
     if (!process.env.HELIUS_API_KEY) throw new Error('HELIUS_API_KEY is not configured');
-    await this.migrateLegacyCheckpoints();
     await this.refreshSubscriptions();
     if (this.stopped) return;
     this.lastDrainStartedAt = Date.now();
@@ -241,10 +186,6 @@ export class ParsedStreamSupervisor {
       && ['push', 'telegram'].every(name => now - (this.lastSuccessfulDrain.get(name) ?? this.lastDrainStartedAt) < DRAIN_TIMEOUT_MS);
   }
 
-  isRecovering() {
-    return [...this.connectionHealth.values()].some(connection => connection.acknowledged && !connection.recovered);
-  }
-
   liveActivity() {
     return { watchedAddresses: this.watchedAddresses, lastLiveFrameAt: new Date(this.lastLiveFrameAt) };
   }
@@ -264,18 +205,6 @@ export class ParsedStreamSupervisor {
       })
         .catch(error => console.error(`${name} drain failed`, { reason: error instanceof Error ? error.name : 'UnknownError' }))
         .finally(() => this.activeDrains.delete(name));
-    }
-  }
-
-  private async migrateLegacyCheckpoints() {
-    const db = await collections();
-    if (await db.pipelineCheckpoints.findOne({ _id: { $regex: '^solana-parsed-address:' } })) return;
-    const { addresses } = await eligibleSubscriptionPlan();
-    const groups = chunks(addresses, ADDRESSES_PER_CONNECTION);
-    for (const [index, group] of groups.entries()) {
-      const previous = await getCheckpoint(`solana-parsed-stream:${index}`);
-      if (previous == null) continue;
-      for (const address of group) await saveCheckpoint(addressCheckpointId(address), previous);
     }
   }
 
@@ -320,7 +249,7 @@ export class ParsedStreamSupervisor {
     const socket = this.createSocket(`${parsedStreamUrl()}/?api-key=${encodeURIComponent(apiKey)}`);
     const health: ConnectionHealth = {
       lastTransportAt: Date.now(), lastProgressAt: Date.now(),
-      pending: 0, acknowledged: false, recovered: false,
+      pending: 0, acknowledged: false,
     };
     this.connectionHealth.set(connectionIndex, health);
     const pingIds = new Set<number>();
@@ -331,71 +260,36 @@ export class ParsedStreamSupervisor {
     let pingTimer: NodeJS.Timeout | undefined;
     let transportTimer: NodeJS.Timeout | undefined;
     let subscriptionTimer: NodeJS.Timeout | undefined;
-    let recoveryStarted = false;
-    let recovered = false;
+    let anchored = false;
     let closed = false;
-    let recoveryTimer: NodeJS.Timeout | undefined;
     let slotFallbackTimer: NodeJS.Timeout | undefined;
-    let latestDurableLiveSlot = 0;
-    let checkpointSlot = 0;
-    let lastCheckpointAt = 0;
+    let latestLiveSlot = 0;
     let lastLiveFrameAt = Date.now();
     let lastProbeAt = Date.now();
     let probeAddress = addresses[0];
     let probing = false;
-    const recoveryController = new AbortController();
+    const controller = new AbortController();
     const current = () => !closed && !processingFailed && !this.stopped && generation === this.generation;
     const received = () => { health.lastTransportAt = Date.now(); };
 
-    const checkpointLiveProgress = async () => {
-      if (!current() || !recovered || Date.now() - lastCheckpointAt < CHECKPOINT_INTERVAL_MS) return;
-      const safeSlot = latestDurableLiveSlot - CHECKPOINT_OVERLAP_SLOTS;
-      if (safeSlot <= checkpointSlot) return;
-      await saveAddressCheckpoints(addresses, safeSlot);
-      checkpointSlot = safeSlot;
-      lastCheckpointAt = Date.now();
-    };
-
     const probeQuietStream = async () => {
-      if (!current() || !recovered || health.pending || probing || !probeAddress) return;
+      if (!current() || health.pending || probing || !probeAddress) return;
       const now = Date.now();
       if (now - lastLiveFrameAt < QUIET_STREAM_PROBE_MS || now - lastProbeAt < QUIET_STREAM_PROBE_MS) return;
       probing = true;
       lastProbeAt = now;
       const frameAt = lastLiveFrameAt;
       try {
-        const upstreamSlot = await newestAddressSlot(apiKey, probeAddress, recoveryController.signal);
-        const durableSlot = Math.max(latestDurableLiveSlot, checkpointSlot);
-        if (current() && frameAt === lastLiveFrameAt && !health.pending && durableSlot
-          && upstreamSlot !== null && upstreamSlot > durableSlot + CHECKPOINT_OVERLAP_SLOTS) {
+        const upstreamSlot = await newestAddressSlot(probeAddress, controller.signal);
+        const lastSeen = latestLiveSlot;
+        if (current() && frameAt === lastLiveFrameAt && !health.pending && lastSeen
+          && upstreamSlot !== null && upstreamSlot > lastSeen + PROBE_SLOT_GRACE) {
           console.warn('solana_stream_quiet_with_confirmed_activity', { connectionIndex });
           socket.terminate();
         }
       } catch {
         // A failed probe is inconclusive, not proof the live socket is broken.
       } finally { probing = false; }
-    };
-
-    const recover = async (slot: number) => {
-      if (!current()) return;
-      const startedAt = Date.now();
-      try {
-        await backfillTrackedAddresses(
-          addresses, slot, () => this.refreshSubscriptions(), current, recoveryController.signal,
-        );
-        if (!current()) return;
-        recovered = true;
-        health.recovered = true;
-        checkpointSlot = slot;
-        console.info('solana_stream_recovery_complete', { connectionIndex, slot, durationMs: Date.now() - startedAt });
-      } catch (error) {
-        if (!current()) return;
-        // A slow or unavailable REST endpoint must not tear down a healthy live socket.
-        const reason = error instanceof Error
-          ? error.message.match(/^Helius Parsed Events failed \(\d{3}\)/)?.[0] ?? error.name : 'UnknownError';
-        console.warn('solana_stream_recovery_retry', { connectionIndex, slot, durationMs: Date.now() - startedAt, reason });
-        recoveryTimer = setTimeout(() => { void recover(slot); }, RECOVERY_RETRY_MS);
-      }
     };
 
     const enqueue = (task: () => Promise<void>) => {
@@ -416,27 +310,27 @@ export class ParsedStreamSupervisor {
       });
     };
 
-    const beginRecovery = async (slot: number, source: 'stream_ping' | 'confirmed_rpc') => {
-      if (recoveryStarted || !current() || subscriptionIds.size !== 0) return;
-      recoveryStarted = true;
+    const anchorLiveStream = async (slot: number, source: 'stream_ping' | 'confirmed_rpc') => {
+      if (anchored || !current() || subscriptionIds.size !== 0) return;
+      anchored = true;
       clearTimeout(slotFallbackTimer);
-      // Apply the live slot floor before history runs. Paused transactions must not replay.
+      // Set the post-pause boundary once. Never fetch history, even after a disconnect.
       await resumeAccountsAtSlot(addresses, slot);
-      console.info('solana_stream_recovery_anchor', { connectionIndex, slot, source });
-      void recover(slot);
+      console.info('solana_stream_live_anchor', { connectionIndex, slot, source });
+      latestLiveSlot = Math.max(latestLiveSlot, slot);
     };
 
-    const lookupRecoverySlot = async () => {
-      if (recoveryStarted || !current()) return;
+    const lookupLiveSlot = async () => {
+      if (anchored || !current()) return;
       try {
-        const slot = await confirmedRpcSlot(apiKey, recoveryController.signal);
+        const slot = await confirmedRpcSlot(controller.signal);
         // Order the database resume with live frames and ignore stale sockets or a winning ping.
-        enqueue(() => beginRecovery(slot, 'confirmed_rpc'));
+        enqueue(() => anchorLiveStream(slot, 'confirmed_rpc'));
       } catch (error) {
-        if (recoveryStarted || !current()) return;
+        if (anchored || !current()) return;
         // Keep the socket live and do not log transport errors that can contain the API key.
-        console.warn('solana_stream_recovery_anchor_retry', { connectionIndex, reason: error instanceof Error ? error.name : 'UnknownError' });
-        slotFallbackTimer = setTimeout(() => { void lookupRecoverySlot(); }, RECOVERY_RETRY_MS);
+        console.warn('solana_stream_live_anchor_retry', { connectionIndex, reason: error instanceof Error ? error.name : 'UnknownError' });
+        slotFallbackTimer = setTimeout(() => { void lookupLiveSlot(); }, SLOT_RETRY_MS);
       }
     };
 
@@ -507,22 +401,14 @@ export class ParsedStreamSupervisor {
             sendPing();
             // Some Parsed Streams gateways return a keepalive acknowledgement, not a slot.
             // The timer also covers a missing response and does not block live processing.
-            slotFallbackTimer = setTimeout(() => { void lookupRecoverySlot(); }, SLOT_PING_GRACE_MS);
+            slotFallbackTimer = setTimeout(() => { void lookupLiveSlot(); }, SLOT_PING_GRACE_MS);
           }
           return;
         }
         if ('id' in message && message.id != null && pingIds.delete(message.id)) {
           const slot = pingSlot(message.result);
           if (slot !== null && subscriptionIds.size === 0) {
-            if (!recoveryStarted) {
-              await beginRecovery(slot, 'stream_ping');
-            } else if (recovered) {
-              // All live frames before this ping are durable, and its historical
-              // range has already been covered. Avoid skipping a recovery gap.
-              await saveAddressCheckpoints(addresses, slot);
-              checkpointSlot = Math.max(checkpointSlot, slot);
-              lastCheckpointAt = Date.now();
-            }
+            if (!anchored) await anchorLiveStream(slot, 'stream_ping');
           }
           return;
         }
@@ -537,8 +423,7 @@ export class ParsedStreamSupervisor {
               streamTiming: { streamReceivedAt, streamProcessingStartedAt },
               onCooldown: () => this.refreshSubscriptions(),
             });
-            latestDurableLiveSlot = Math.max(latestDurableLiveSlot, positiveSlot(transaction.slot) ?? 0);
-            await checkpointLiveProgress();
+            latestLiveSlot = Math.max(latestLiveSlot, positiveSlot(transaction.slot) ?? 0);
           } finally {
             this.timing.record(connectionIndex, transaction, streamReceivedAt, streamProcessingStartedAt, Date.now());
           }
@@ -552,8 +437,7 @@ export class ParsedStreamSupervisor {
 
     socket.addEventListener('close', (event) => {
       closed = true;
-      recoveryController.abort();
-      if (recoveryTimer) clearTimeout(recoveryTimer);
+      controller.abort();
       clearTimeout(slotFallbackTimer);
       if (pingTimer) clearInterval(pingTimer);
       clearInterval(transportTimer);
