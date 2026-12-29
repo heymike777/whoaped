@@ -115,7 +115,6 @@ export type DiscoverySyncDocument = {
   lastFailureReportAt?: Date;
   lastReport?: { status: 'ok' | 'error'; parsed: number | null; added: number | null; missing: number | null; finishedAt: Date; error?: string };
 };
-export type PipelineCheckpointDocument = { _id: string; lastSlot: number; updatedAt: Date };
 export type TrackingStateDocument = {
   _id: string; paused?: boolean; cooldownUntil?: Date; cooldownStartedAt?: Date;
   reason?: string; resumePending?: boolean; ignoreThroughSlot?: number; updatedAt: Date;
@@ -190,7 +189,6 @@ export type Collections = {
   portfolioSnapshots: Collection<PortfolioSnapshotDocument>;
   discoveryProfiles: Collection<DiscoveryProfileDocument>;
   discoverySync: Collection<DiscoverySyncDocument>;
-  pipelineCheckpoints: Collection<PipelineCheckpointDocument>;
   deviceTokens: Collection<DeviceTokenDocument>;
   notificationJobs: Collection<NotificationJobDocument>;
   telegramJobs: Collection<TelegramJobDocument>;
@@ -230,7 +228,6 @@ function databaseCollections(database: Db): Collections {
     portfolioSnapshots: database.collection<PortfolioSnapshotDocument>('portfolio_snapshots'),
     discoveryProfiles: database.collection<DiscoveryProfileDocument>('discovery_profiles'),
     discoverySync: database.collection<DiscoverySyncDocument>('discovery_sync'),
-    pipelineCheckpoints: database.collection<PipelineCheckpointDocument>('pipeline_checkpoints'),
     deviceTokens: database.collection<DeviceTokenDocument>('device_tokens'),
     notificationJobs: database.collection<NotificationJobDocument>('notification_jobs'),
     telegramJobs: database.collection<TelegramJobDocument>('telegram_jobs'),

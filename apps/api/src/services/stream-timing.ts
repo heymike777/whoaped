@@ -1,3 +1,4 @@
+import { mainnetRpc, mainnetRpcAvailable } from './mainnet-rpc.js';
 import type { ParsedSolanaTransaction } from '../chains/solana.js';
 
 const SAMPLE_MS = 60_000;
@@ -7,10 +8,9 @@ const BLOCK_TO_STREAM_SLOW_MS = 10_000;
 const SLOW_LOG_INTERVAL_MS = 5_000;
 
 async function lookupBlockTime(slot: number): Promise<number | null> {
-  const key = process.env.HELIUS_API_KEY;
-  if (!key || !Number.isSafeInteger(slot) || slot <= 0) return null;
+  if (!mainnetRpcAvailable() || !Number.isSafeInteger(slot) || slot <= 0) return null;
   try {
-    const response = await fetch('https://mainnet.helius-rpc.com/?api-key=' + encodeURIComponent(key), {
+    const response = await mainnetRpc({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getBlockTime', params: [slot] }),

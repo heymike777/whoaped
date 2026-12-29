@@ -1,3 +1,4 @@
+import { mainnetRpcAvailable } from '../services/mainnet-rpc.js';
 import { address } from '@solana/kit';
 
 export const PREMIUM_PLANS = {
@@ -13,7 +14,7 @@ export function premiumPlan(value: string): PremiumPlan {
   return value;
 }
 export function usdcCheckoutAvailable() {
-  if (process.env.PRO_SEEKER_USDC_ENABLED !== 'true' || !process.env.HELIUS_API_KEY) return false;
+  if (process.env.PRO_SEEKER_USDC_ENABLED !== 'true' || !mainnetRpcAvailable()) return false;
   try { return Boolean(address(process.env.USDC_TREASURY_ADDRESS ?? '')); }
   catch { return false; }
 }

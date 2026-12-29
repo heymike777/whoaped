@@ -2,7 +2,7 @@
 
 ## Recommendation
 
-Use MongoDB as the primary store. Collections match the product boundaries: users, sessions, wallets, normalized transactions, short-lived ingestion events, device tokens, notification jobs, and pipeline checkpoints.
+Use MongoDB as the primary store. Collections match the product boundaries: users, sessions, wallets, normalized transactions, short-lived ingestion events, device tokens, and notification jobs.
 
 MongoDB is not inherently better than Postgres for this workload, but it is now the chosen operational standard. Correctness is preserved with compound unique indexes for ingestion events, normalized transactions, active wallets, and notification jobs. Raw ingestion payloads expire after seven days through a TTL index. The API performs the small wallet-to-activity lookup in application code; cursor pagination should be added before feed volume grows.
 
@@ -15,7 +15,7 @@ flowchart LR
   P -->|"active address set"| W["Parsed Streams worker"]
   S["Solana"] --> H["Helius Parsed Streams"]
   H -->|"decoded confirmed transaction"| W
-  W -->|"gap recovery"| B["Helius Parsed Events REST"]
+  W -->|"RPC and DAS reads"| B["OrbitFlare or Helius"]
   W --> D["Idempotency + chain adapter"]
   D --> P
   P -->|"transaction change stream"| A
@@ -40,10 +40,10 @@ Each API replica caches its result for five minutes and shares one refresh acros
 - Short-lived ingestion events are unique on `(provider, externalId)`.
 - Feed events are unique on `(walletId, chain, txHash, eventIndex)`.
 - Notification jobs are unique on `(deviceTokenId, transactionId)`.
-- Every new Solana transaction stores its slot. The worker persists the last completely processed slot per address in `pipeline_checkpoints`.
+- Every new Solana transaction stores its slot.
 - Feed reads use `(user_id, occurred_at desc)` and should move from offset to cursor pagination before public launch.
 
-MongoDB upserts make duplicate stream deliveries and REST backfill overlap harmless. `findOneAndUpdate` atomically leases pending push jobs so concurrent drain calls cannot claim the same job. A transfer between two watched wallets intentionally creates one feed event per watched wallet because the user-facing direction differs.
+MongoDB upserts make duplicate stream deliveries harmless. `findOneAndUpdate` atomically leases pending push jobs so concurrent drain calls cannot claim the same job. A transfer between two watched wallets intentionally creates one feed event per watched wallet because the user-facing direction differs.
 
 ## Scaling the transaction store
 
@@ -61,9 +61,7 @@ Do not introduce Redis initially. MongoDB provides the required uniqueness const
 
 The worker polls the distinct active Solana address set every five seconds. It creates one subscription per 100 addresses, up to 25 subscriptions (2,500 addresses) on each WebSocket connection, matching Helius's beta limits. Address changes rebuild the connection set. MongoDB remains the source of truth, so API instances never need to coordinate socket state.
 
-Parsed Streams delivers at most once and has no replay. Each connection sends JSON-RPC `ping` messages to survive the ten-minute idle timeout. On reconnect, the worker compares its persisted slot checkpoint with the current slot and queries Parsed Events history for every address in that connection over the missing slot range. Writes and notifications remain idempotent.
-
-Reconnect recovery runs separately from the ordered live queue. While history is incomplete, live transactions can be delivered, but live pings cannot advance the checkpoint past the gap. History requests time out and retry without dropping a healthy socket; a closed socket cancels its history requests.
+Parsed Streams delivers at most once and has no replay. Each connection sends JSON-RPC `ping` messages to survive the ten-minute idle timeout. On reconnect the worker resumes live delivery only. The first ping or confirmed slot RPC sets the boundary for accounts leaving a pause; it does not initiate a history read. Transactions missed during outages or subscription changes are not recovered. Stored transactions and queued deliveries are retained.
 
 The worker's `solana_stream_timing_sample` and `solana_stream_timing_slow` logs distinguish block-to-WebSocket time, local queue wait, and transaction processing time. Block-to-WebSocket time is approximate; if the frame has no block timestamp, a rate-limited RPC sample looks it up off the delivery path. A saved live ingestion event also records its exact `streamReceivedAt` and `streamProcessingStartedAt` timestamps for signature-level diagnosis.
 
@@ -81,6 +79,6 @@ The first dollars should go to reliable ingestion, backups, and database observa
 
 - Only public wallet addresses are accepted. No wallet connection or key custody exists.
 - Anonymous sessions store only a SHA-256 token hash server-side.
-- Secrets remain server-side; `HELIUS_API_KEY`, optional `JUPITER_API_KEY`, and Firebase Admin credentials are never shipped in the mobile binary.
-- Solana token metadata resolves from Jupiter's verified token data first, falls back to Helius DAS/on-chain metadata, and is cached per mint in MongoDB.
+- Secrets remain server-side; `HELIUS_API_KEY`, optional `ORBITFLARE_API_KEY`, optional `JUPITER_API_KEY`, and Firebase Admin credentials are never shipped in the mobile binary.
+- Solana token metadata resolves from Jupiter's verified token data first, falls back to DAS metadata, and is cached per mint in MongoDB.
 - Before launch: add rate limits, device attestation, secret rotation, webhook IP/auth validation where supported, and account recovery.

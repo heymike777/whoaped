@@ -7,7 +7,6 @@ let database: typeof import('../db.js');
 let quota: typeof import('../services/rate-limits.js');
 let accounts: typeof import('../services/accounts.js');
 let ingest: typeof import('../services/parsed-transactions.js')['ingestParsedTransaction'];
-let history: typeof import('../services/parsed-events.js')['backfillParsedEvents'];
 let db: Collections;
 let now: Date;
 const user = 'telegram:123', other = 'other-user';
@@ -20,7 +19,6 @@ beforeAll(async () => {
   database = await import('../db.js'); quota = await import('../services/rate-limits.js');
   accounts = await import('../services/accounts.js');
   ingest = (await import('../services/parsed-transactions.js')).ingestParsedTransaction;
-  history = (await import('../services/parsed-events.js')).backfillParsedEvents;
   db = await database.collections();
 }, 120_000);
 afterAll(async () => { await database?.closeDatabase(); await replica?.stop(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
@@ -203,57 +201,13 @@ describe('per-account transaction limits', () => {
     const pushes = await db.notificationJobs.find({ dedupeKey: 'solana:separate-deliveries' }).toArray();
     expect(pushes.map(job => job._id)).toEqual([first?._id]);
   });
-  it('keeps a shared address for another account, but never ingests or backfills the paused account', async () => {
+  it('keeps a shared address for another account, but never ingests the paused account', async () => {
     await db.wallets.insertOne({ _id: 'shared-other', userId: other, address, name: 'Other', chain: 'solana', status: 'active', createdAt: new Date(0), deletedAt: null });
     await seed(20); await quota.admitAccountTransaction(user, 'over-limit', 500, now);
     expect((await quota.eligibleSubscriptionPlan()).addresses).toEqual([address]);
-    expect(await quota.backfillStartSlot(exclusive, 1, 1000)).toBeNull();
-    expect(await quota.backfillStartSlot(address, 1, 1000)).toBe(1);
     await ingest({ signature: 'shared-new', slot: 501, accountKeys: [address], nativeTransfers: [{ fromUserAccount: address, toUserAccount: 'receiver', amount: 1_000_000_000 }] }, { provider: 'helius-parsed-stream' });
     expect(await db.transactions.countDocuments({ userId: user, txHash: 'shared-new' })).toBe(0);
     expect(await db.transactions.countDocuments({ userId: other, txHash: 'shared-new' })).toBe(1);
-    expect(await db.rateEvents.countDocuments({ userId: user })).toBe(20);
-  });
-  it('finds the earliest eligible shared-wallet slot without replaying a pause or cooldown', async () => {
-    const watch = { address, name: 'Shared', chain: 'solana' as const, status: 'active' as const, createdAt: new Date(0), deletedAt: null };
-    await db.wallets.insertMany([
-      { ...watch, _id: 'shared-other', userId: other, status: 'syncing' },
-      { ...watch, _id: 'error-watch', userId: 'error-owner', status: 'error' },
-      { ...watch, _id: 'deleted-watch', userId: 'deleted-owner', deletedAt: now },
-    ]);
-    await db.trackingStates.insertMany([
-      { _id: user, ignoreThroughSlot: 500, updatedAt: now },
-      { _id: other, ignoreThroughSlot: 300, updatedAt: now },
-    ]);
-    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBe(301);
-    await db.trackingStates.updateOne({ _id: other }, { $set: { paused: true } });
-    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBe(501);
-    await db.trackingStates.updateOne({ _id: user }, { $set: { cooldownUntil: new Date(now.getTime() + 1) } });
-    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBeNull();
-    expect(await quota.backfillStartSlot(address, 10, 500, new Date(now.getTime() + 1))).toBeNull();
-    expect(await quota.backfillStartSlot(address, 510, 1000, new Date(now.getTime() + 1))).toBe(510);
-
-    await db.trackingStates.updateOne({ _id: user }, { $set: { resumePending: true, cooldownUntil: now } });
-    expect(await quota.eligibleSubscriptionPlan(now)).toEqual({
-      addresses: [exclusive, address], resuming: [user], fingerprint: JSON.stringify([[exclusive, address], [user]]),
-    });
-    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBeNull();
-    await db.trackingStates.deleteOne({ _id: other });
-    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBe(1);
-    expect(await quota.backfillStartSlot('not-watched', 1, 1000, now)).toBeNull();
-  });
-  it('makes zero paid history calls for paused wallets and stops pagination at cooldown', async () => {
-    await quota.setAccountTrackingPaused(user, true);
-    await history(exclusive, 1, 1000);
-    expect(fetch).not.toHaveBeenCalled();
-    await db.trackingStates.deleteMany({});
-    const onCooldown = vi.fn().mockResolvedValue(undefined);
-    vi.mocked(fetch).mockResolvedValue({ ok: true, json: async () => ({
-      data: Array.from({ length: 100 }, (_, i) => ({ parserStatus: 'OK', signature: `history:${i}`, parsed: { slot: i + 1, accountKeys: [address], feePayer: address } })), paginationToken: 'more',
-    }) } as Response);
-    const result = await history(address, 1, 1000, 20, { onCooldown });
-    expect(result.pages).toBe(1); expect(fetch).toHaveBeenCalledTimes(1);
-    expect(onCooldown).toHaveBeenCalledTimes(1);
     expect(await db.rateEvents.countDocuments({ userId: user })).toBe(20);
   });
   it('resumes at a fresh slot, skipping the entire cooldown gap without a history request', async () => {
@@ -262,8 +216,6 @@ describe('per-account transaction limits', () => {
     expect((await quota.eligibleSubscriptionPlan()).addresses).toContain(exclusive);
     await quota.resumeAccountsAtSlot([address, exclusive], 1000, now);
     expect((await db.trackingStates.findOne({ _id: user }))?.ignoreThroughSlot).toBe(1000);
-    expect(await quota.backfillStartSlot(address, 1, 1000, now)).toBeNull();
-    await history(address, 1, 1000);
     expect(fetch).not.toHaveBeenCalled();
     expect((await quota.admitAccountTransaction(user, 'old-slot', 1000, now)).allowed).toBe(false);
     expect((await quota.admitAccountTransaction(user, 'new-slot', 1001, now)).allowed).toBe(true);
@@ -324,7 +276,7 @@ describe('per-account transaction limits', () => {
     expect(resumed.status).toBe(200); expect((await db.trackingStates.findOne({ _id: user }))?.resumePending).toBe(true);
   });
 
-  it('pauses future mobile and Telegram accounts without subscribing or making paid history requests, and resumes only temporary pauses', async () => {
+  it('pauses future mobile and Telegram accounts without subscribing, and resumes only temporary pauses', async () => {
     const maintenance = await import('../services/tracking-maintenance.js');
     const { createAnonymousSession } = await import('../auth.js');
     const manual = 'manual-pause';
@@ -347,8 +299,6 @@ describe('per-account transaction limits', () => {
       { _id: 'new-telegram', userId: 'telegram:456', address, name: 'Shared', chain: 'solana', status: 'active', createdAt: now },
     ]);
     expect((await quota.eligibleSubscriptionPlan(now)).addresses).toEqual([exclusive, address]);
-    expect(await quota.backfillStartSlot(newAddress, 1, 1000, now)).toBeNull();
-    await history(newAddress, 1, 1000);
     expect(fetch).not.toHaveBeenCalled();
     expect((await quota.admitAccountTransaction(user, 'owner-allowed', 302, now)).allowed).toBe(true);
     expect(await db.telegramJobs.countDocuments()).toBe(0);
@@ -357,9 +307,7 @@ describe('per-account transaction limits', () => {
     expect(await db.trackingStates.findOne({ _id: manual })).toMatchObject({ paused: true });
     expect(await db.trackingStates.findOne({ _id: mobile.userId })).toMatchObject({ paused: false, resumePending: true });
     expect((await quota.eligibleSubscriptionPlan(now)).addresses).toContain(newAddress);
-    expect(await quota.backfillStartSlot(newAddress, 1, 1000, now)).toBeNull();
     await quota.resumeAccountsAtSlot([newAddress, address], 500, now);
-    expect(await quota.backfillStartSlot(newAddress, 1, 1000, now)).toBe(501);
     expect((await quota.admitAccountTransaction(mobile.userId, 'during-pause', 499, now)).allowed).toBe(false);
     expect((await quota.admitAccountTransaction(mobile.userId, 'after-pause', 501, now)).allowed).toBe(true);
   });
@@ -373,7 +321,6 @@ describe('per-account transaction limits', () => {
     await db.wallets.insertOne(wallet);
     expect((await quota.eligibleSubscriptionPlan(now)).addresses).not.toContain(wallet.address);
     expect(await quota.walletTrackingEligible(wallet, 123)).toBe(false);
-    expect(await quota.backfillStartSlot(wallet.address, 1, 123, now)).toBeNull();
     expect((await quota.admitAccountTransaction(other, 'not-admitted', 123, now)).allowed).toBe(false);
     expect(await quota.getTrackingStatus(other)).toMatchObject({ paused: true });
   });

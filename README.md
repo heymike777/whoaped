@@ -12,7 +12,7 @@ The static landing page and Android build archive live in `apps/web`; deployment
 - Native UI: React Native Blur, Linear Gradient, native haptics, Keychain/Keystore
 - Push: Firebase Cloud Messaging through React Native Firebase
 - API: Hono on Node 22
-- Ingestion: Helius Parsed Streams (confirmed WebSocket) with Parsed Events REST backfill
+- Ingestion: Helius Parsed Streams (confirmed WebSocket) without historical replay
 - Live feed: authenticated app WebSocket backed by MongoDB change streams; FCM remains the background fallback
 - Database: MongoDB with automatic indexes and seven-day raw-ingestion retention
 
@@ -78,7 +78,7 @@ npm run dev
 npm run dev:stream
 ```
 
-The first API or worker connection creates the required MongoDB indexes automatically. The worker reads active wallet addresses from MongoDB every five seconds, opens `parsedTransactionSubscribe` subscriptions at confirmed commitment, and persists the last completely processed slot. Helius Parsed Streams is at-most-once, so reconnects use the Parsed Events transaction-history endpoint to backfill the missed slot window before live processing resumes.
+The first API or worker connection creates the required MongoDB indexes automatically. The worker reads active wallet addresses from MongoDB every five seconds and opens `parsedTransactionSubscribe` subscriptions at confirmed commitment. Disconnects can leave gaps: the worker resumes live tracking without fetching history. Set the optional server-side `ORBITFLARE_API_KEY` for standard HTTP reads and DAS (otherwise Helius). Keep `HELIUS_API_KEY` for the live stream.
 
 While Activity is open, the mobile app keeps one authenticated WebSocket to the API. New transaction inserts are delivered through a MongoDB change stream and merged into the feed without polling or showing a refresh spinner. Reconnects and foreground resumes perform a silent reconciliation fetch; pull-to-refresh remains available only as a manual action.
 
@@ -100,4 +100,4 @@ The infrastructure and scaling decisions are documented in [docs/architecture.md
 - Add App Attest / Play Integrity and rate limiting before opening session creation publicly.
 - Move push delivery to a dedicated durable queue when MongoDB job polling becomes a bottleneck.
 - Test FCM permissions and delivery on physical iOS and Android devices.
-- Add ingestion-lag alerting based on `pipeline_checkpoints.updated_at`.
+- Monitor live tracking with `/health/tracking`.

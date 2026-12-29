@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ plan: vi.fn(), resume: vi.fn(), backfill: vi.fn(), ingest: vi.fn(), checkpoint: vi.fn(), save: vi.fn(), bulkSave: vi.fn() }));
-vi.mock('../db.js', () => ({ collections: async () => ({ pipelineCheckpoints: { findOne: mocks.checkpoint, updateOne: mocks.save, bulkWrite: mocks.bulkSave } }) }));
+const mocks = vi.hoisted(() => ({ plan: vi.fn(), resume: vi.fn(), ingest: vi.fn() }));
 vi.mock('../services/rate-limits.js', () => ({ eligibleSubscriptionPlan: mocks.plan, resumeAccountsAtSlot: mocks.resume }));
-vi.mock('../services/parsed-events.js', () => ({ backfillParsedEvents: mocks.backfill }));
 vi.mock('../services/parsed-transactions.js', () => ({ ingestParsedTransaction: mocks.ingest }));
 vi.mock('../services/push.js', () => ({ drainNotificationJobs: vi.fn() }));
 vi.mock('../services/telegram.js', () => ({ drainTelegramJobs: vi.fn() }));
@@ -10,7 +8,7 @@ vi.mock('../services/usdc-payments.js', () => ({ drainUsdcPayments: vi.fn() }));
 vi.mock('../services/telegram-ga4.js', () => ({ drainTelegramGa4Events: vi.fn() }));
 import { drainNotificationJobs } from '../services/push.js';
 import { drainTelegramJobs } from '../services/telegram.js';
-import { ParsedStreamSupervisor, addressCheckpointId, backfillTrackedAddresses, parsedStreamUrl } from '../services/stream-supervisor.js';
+import { ParsedStreamSupervisor, parsedStreamUrl } from '../services/stream-supervisor.js';
 class Socket {
   static OPEN = 1;
   static instances: Socket[] = [];
@@ -44,12 +42,12 @@ function acknowledge(socket: Socket, result: unknown) {
 beforeEach(() => {
   vi.useFakeTimers(); vi.resetAllMocks(); Socket.instances = [];
   vi.stubEnv('HELIUS_API_KEY', 'test-key'); vi.stubGlobal('WebSocket', Socket);
-  mocks.plan.mockResolvedValue(plan(['A', 'B'])); mocks.checkpoint.mockResolvedValue(null);
-  mocks.backfill.mockResolvedValue({ pages: 0, processed: 0 }); mocks.resume.mockResolvedValue(undefined);
+  mocks.plan.mockResolvedValue(plan(['A', 'B']));
+  mocks.resume.mockResolvedValue(undefined);
   supervisor = new ParsedStreamSupervisor(url => new Socket(url) as never);
 });
 afterEach(() => { supervisor.stop(); vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
-describe('live and recovery isolation', () => {
+describe('live-only stream', () => {
   it('migrates the retired production URL even when configured explicitly', async () => {
     vi.stubEnv('HELIUS_PARSED_STREAM_URL', 'wss://fs-beta.helius-rpc.com/');
     await supervisor.start();
@@ -143,7 +141,7 @@ describe('live and recovery isolation', () => {
     expect(supervisor.isHealthy()).toBe(false);
   });
 
-  it('saves durable live progress with an overlap when JSON-RPC ping provides no slot', async () => {
+  it('processes live frames with a fallback slot when JSON-RPC ping provides no slot', async () => {
     mocks.plan.mockResolvedValue(plan(['A']));
     const rpc = vi.fn().mockResolvedValue(new Response(JSON.stringify({ result: 100 })));
     vi.stubGlobal('fetch', rpc);
@@ -156,79 +154,40 @@ describe('live and recovery isolation', () => {
     socket.emit('message', tx('fresh', 400));
     await flush();
     expect(mocks.ingest).toHaveBeenCalled();
-    expect(mocks.bulkSave).toHaveBeenCalledWith([{
-      updateOne: { filter: { _id: addressCheckpointId('A') }, update: { $max: { lastSlot: 250 }, $set: { updatedAt: expect.any(Date) } }, upsert: true },
-    }], { ordered: false });
+    expect(rpc).toHaveBeenCalledTimes(1);
   });
 
-  it('processes live frames during a blocked backfill without advancing past the gap', async () => {
-    mocks.plan.mockResolvedValue(plan(['A']));
-    mocks.checkpoint.mockResolvedValue({ lastSlot: 100 });
-    let complete!: () => void;
-    mocks.backfill.mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve; }));
+  it('only ingests new frames on startup, reconnect and wallet changes without fetching history', async () => {
+    const rpc = vi.fn();
+    vi.stubGlobal('fetch', rpc);
+    vi.stubEnv('ORBITFLARE_API_KEY', 'orbit-key');
+    vi.stubEnv('HELIUS_BACKFILL_MAX_PAGES', '20'); // leftover deployment configuration
     await supervisor.start();
-    const socket = Socket.instances[0];
-    acknowledge(socket, 200);
+    const first = Socket.instances[0];
+    acknowledge(first, 200);
     await flush();
-    expect(mocks.backfill).toHaveBeenCalledWith('A', 100, 200, 20, expect.anything());
     const receivedAt = Date.now();
-    socket.emit('message', tx('newer', 220));
+    first.emit('message', tx('fresh', 220));
     vi.setSystemTime(receivedAt + 1_250);
-    answerPing(socket, 230);
     await flush();
-    expect(mocks.ingest).toHaveBeenCalledWith(expect.objectContaining({ signature: 'newer' }), expect.objectContaining({
+    expect(mocks.ingest).toHaveBeenCalledWith(expect.objectContaining({ signature: 'fresh' }), expect.objectContaining({
       streamTiming: { streamReceivedAt: receivedAt, streamProcessingStartedAt: receivedAt + 1_250 },
     }));
-    expect(mocks.save).not.toHaveBeenCalled();
-    expect(mocks.bulkSave).not.toHaveBeenCalled();
-    complete();
+    first.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    acknowledge(Socket.instances[1], 500);
     await flush();
-    expect(mocks.save.mock.calls.map(([, update]) => update.$max.lastSlot)).toEqual([200]);
-    await vi.advanceTimersByTimeAsync(540_000);
-    answerPing(socket, 300);
-    await flush();
-    expect(mocks.save).toHaveBeenCalledTimes(1);
-    expect(mocks.bulkSave).toHaveBeenCalledWith([{
-      updateOne: { filter: { _id: addressCheckpointId('A') }, update: { $max: { lastSlot: 300 }, $set: { updatedAt: expect.any(Date) } }, upsert: true },
-    }], { ordered: false });
-  });
-
-  it('retries failed backfill on the same healthy socket from the durable checkpoint', async () => {
-    mocks.plan.mockResolvedValue(plan(['A']));
-    mocks.checkpoint.mockResolvedValue({ lastSlot: 100 });
-    mocks.backfill.mockRejectedValueOnce(new Error('history temporarily unavailable'));
-    await supervisor.start();
-    const socket = Socket.instances[0];
-    acknowledge(socket, 200);
-    await flush();
-    socket.emit('message', tx('still-live', 220));
-    await flush();
-    expect(mocks.ingest).toHaveBeenCalledTimes(1);
-    expect(socket.closed).toBe(false);
-    expect(mocks.save).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(mocks.backfill).toHaveBeenCalledTimes(2);
-    expect(mocks.backfill).toHaveBeenLastCalledWith('A', 100, 200, 20, expect.anything());
-    expect(mocks.save).toHaveBeenCalledTimes(1);
-  });
-
-  it('cancels in-flight history when the socket closes without saving its checkpoint', async () => {
-    mocks.plan.mockResolvedValue(plan(['A']));
-    mocks.checkpoint.mockResolvedValue({ lastSlot: 100 });
-    let signal: AbortSignal | undefined;
-    mocks.backfill.mockImplementationOnce(async (_address, _from, _to, _limit, options) => {
-      signal = options.signal;
-      await new Promise<void>((resolve) => signal!.addEventListener('abort', () => resolve(), { once: true }));
-    });
-    await supervisor.start();
-    const socket = Socket.instances[0];
-    acknowledge(socket, 200);
-    await flush();
-    expect(signal?.aborted).toBe(false);
-    socket.close();
-    await flush();
-    expect(signal?.aborted).toBe(true);
-    expect(mocks.save).not.toHaveBeenCalled();
+    mocks.plan.mockResolvedValue(plan(['A', 'B', 'C']));
+    await supervisor.refreshSubscriptions();
+    const current = Socket.instances[2];
+    acknowledge(current, { slot: 800 });
+    current.emit('message', tx('next', 801));
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(current.url).toBe('wss://beta.helius-rpc.com/?api-key=test-key');
+    expect(mocks.ingest.mock.calls.map(([event]) => event.signature)).toEqual(['fresh', 'next']);
+    expect(mocks.resume).toHaveBeenLastCalledWith(['A', 'B', 'C'], 800);
+    expect(rpc).not.toHaveBeenCalled();
+    expect(supervisor.isHealthy()).toBe(true);
   });
 });
 describe('upstream quota enforcement', () => {
@@ -261,29 +220,24 @@ describe('upstream quota enforcement', () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(Socket.instances).toHaveLength(1);
   });
-  it('uses a fresh provider ping to initialize resumption before backfill', async () => {
+  it('uses a fresh provider ping to initialize resumption after a pause', async () => {
     mocks.plan.mockResolvedValue(plan(['A'], ['user']));
     await supervisor.start(); const socket = Socket.instances[0]; socket.emit('open');
     socket.emit('message', { data: JSON.stringify({ id: 1, result: 999 }) });
     socket.emit('message', { data: JSON.stringify({ id: 100000, result: 500 }) });
     await flush();
     expect(mocks.resume).toHaveBeenCalledWith(['A'], 500);
-    expect(mocks.save).toHaveBeenCalledWith({ _id: addressCheckpointId('A') }, expect.objectContaining({ $max: { lastSlot: 500 } }), { upsert: true });
-    expect(mocks.backfill).not.toHaveBeenCalled();
   });
-  it('accepts the observed Helius { slot } ping response for resumption and checkpoints', async () => {
+  it('accepts the observed Helius { slot } ping response for resumption only', async () => {
     mocks.plan.mockResolvedValue(plan(['A'], ['user']));
     await supervisor.start();
     const socket = Socket.instances[0];
     acknowledge(socket, { slot: 500 });
     await flush();
     expect(mocks.resume).toHaveBeenCalledExactlyOnceWith(['A'], 500);
-    expect(mocks.save).toHaveBeenCalledWith({ _id: addressCheckpointId('A') }, expect.objectContaining({ $max: { lastSlot: 500 } }), { upsert: true });
     answerPing(socket, { slot: 510 });
     await flush();
-    expect(mocks.bulkSave).toHaveBeenCalledWith([{
-      updateOne: { filter: { _id: addressCheckpointId('A') }, update: { $max: { lastSlot: 510 }, $set: { updatedAt: expect.any(Date) } }, upsert: true },
-    }], { ordered: false });
+    expect(mocks.resume).toHaveBeenCalledTimes(1);
   });
   it('uses a confirmed RPC slot if the stream ping has no usable slot', async () => {
     mocks.plan.mockResolvedValue(plan(['A'], ['user']));
@@ -299,7 +253,6 @@ describe('upstream quota enforcement', () => {
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getSlot', params: [{ commitment: 'confirmed' }] }),
     }));
     expect(mocks.resume).toHaveBeenCalledExactlyOnceWith(['A'], 600);
-    expect(mocks.bulkSave).not.toHaveBeenCalled();
   });
   it('retries a missing anchor without blocking live frames or resuming on a closed socket', async () => {
     mocks.plan.mockResolvedValue(plan(['A'], ['user']));
@@ -320,22 +273,5 @@ describe('upstream quota enforcement', () => {
     reply(new Response(JSON.stringify({ result: 600 })));
     await flush();
     expect(mocks.resume).not.toHaveBeenCalled();
-  });
-  it('keeps checkpoints attached to addresses when connection groups change', async () => {
-    mocks.checkpoint.mockImplementation(async ({ _id }) => ({ lastSlot: _id.endsWith(':A') ? 10 : 20 }));
-    await backfillTrackedAddresses(['B', 'A'], 100);
-    expect(mocks.backfill).toHaveBeenCalledWith('A', 10, 100, 20, expect.anything());
-    expect(mocks.backfill).toHaveBeenCalledWith('B', 20, 100, 20, expect.anything());
-  });
-  it('never advances a checkpoint when generation changes during history recovery', async () => {
-    let current = true;
-    mocks.checkpoint.mockResolvedValue({ lastSlot: 10 });
-    mocks.backfill.mockImplementation(async () => { current = false; return { pages: 1, processed: 0 }; });
-    await backfillTrackedAddresses(['A'], 100, undefined, () => current);
-    expect(mocks.save).not.toHaveBeenCalled();
-  });
-  it('does not start paid history work for stale generations', async () => {
-    await backfillTrackedAddresses(['A'], 100, undefined, () => false);
-    expect(mocks.backfill).not.toHaveBeenCalled(); expect(mocks.save).not.toHaveBeenCalled();
   });
 });

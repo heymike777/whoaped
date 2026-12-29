@@ -1,3 +1,4 @@
+import { mainnetRpc, mainnetRpcAvailable } from './mainnet-rpc.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import {
   AccountRole, address, appendTransactionMessageInstructions, blockhash, compileTransaction,
@@ -13,9 +14,9 @@ import { grantPaidOrder } from './premium-access.js';
 import { refreshPaidTrackingPolicy } from './rate-limits.js';
 
 async function rpc<T>(method: string, params: unknown[]): Promise<T> {
-  if (!process.env.HELIUS_API_KEY) throw new BillingError('Payment verification is temporarily unavailable.');
+  if (!mainnetRpcAvailable()) throw new BillingError('Payment verification is temporarily unavailable.');
   try {
-    const response = await fetch(`https://mainnet.helius-rpc.com/?api-key=${encodeURIComponent(process.env.HELIUS_API_KEY)}`, {
+    const response = await mainnetRpc({
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }), signal: AbortSignal.timeout(10_000),
     });
     const result = await response.json() as { result: T; error?: unknown };
@@ -112,7 +113,7 @@ export async function reportUsdcSignature(userId: string, id: string, signature:
   return getPaymentOrder(userId, id);
 }
 export async function drainUsdcPayments() {
-  if (!process.env.HELIUS_API_KEY) return;
+  if (!mainnetRpcAvailable()) return;
   const db = await collections();
   for (let i = 0; i < 5; i++) {
     const now = new Date();

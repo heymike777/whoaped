@@ -35,7 +35,7 @@ const refreshDiscovery = () => {
 const publishHeartbeat = () => {
   if (stopping || heartbeatInProgress) return;
   heartbeatInProgress = true;
-  void publishWorkerHeartbeat(supervisor.isHealthy(), supervisor.isRecovering(), new Date(), supervisor.liveActivity())
+  void publishWorkerHeartbeat(supervisor.isHealthy(), new Date(), supervisor.liveActivity())
     .catch(() => console.warn('solana_stream_heartbeat_failed'))
     .finally(() => { heartbeatInProgress = false; });
 };
