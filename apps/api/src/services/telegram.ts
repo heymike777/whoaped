@@ -19,6 +19,7 @@ import { interactionLabel, recordTelegramEvent } from './telegram-analytics.js';
 import { formatPortfolio, getPortfolioSnapshot } from './telegram-portfolio.js';
 import { CLAIM_FUND_BUTTON, telegramClaimScans } from './telegram-claim-fund.js';
 import { validSolanaAddress } from './solana-address.js';
+import { guardText, inspectNewWatches, newWatch } from './watch-guard.js';
 import { claimDiscoveryReportChat, formatDiscoveryReport, getDiscoveryCatalog, isDiscoveryReportAdmin } from './kolscan-discovery.js';
 import { searchDiscoveryProfiles } from './discovery-search.js';
 
@@ -170,6 +171,10 @@ export async function handleTelegramUpdate(update: Update) {
     const profile = (await getDiscoveryCatalog()).profiles.find(item => item.address === address);
     if (!profile) return send(chatId, 'This profile is no longer in Discovery. Open /discovery again.');
     if (tracking) {
+      const verdict = (await inspectNewWatches([address])).get(address)!;
+      if (verdict !== 'ok' && verdict !== 'pending') {
+        return send(chatId, verdict === 'busy' ? 'This address is too active. Try again in an hour.' : guardText[verdict]);
+      }
       const result = await withAccountMutation(userId, async (database, session, accountId) => {
         const options = { session };
         if (await database.wallets.findOne({ userId: accountId, address, deletedAt: null }, options)) return 'already';
@@ -177,7 +182,7 @@ export async function handleTelegramUpdate(update: Update) {
         try {
           // A newly tapped Track action needs a new ID if the old wallet was removed.
           const result = await database.wallets.updateOne({ _id: `tg:discovery:${chatId}:${update.update_id}:${address}` }, { $setOnInsert: {
-            userId: accountId, name: profile.name.slice(0, 40), address, chain: 'solana', status: 'active', createdAt: new Date(), deletedAt: null,
+            userId: accountId, name: profile.name.slice(0, 40), address, chain: 'solana', ...newWatch(verdict), createdAt: new Date(), deletedAt: null,
           } }, { ...options, upsert: true });
           return result.upsertedCount ? 'added' : 'already';
         } catch (error) {
@@ -187,7 +192,7 @@ export async function handleTelegramUpdate(update: Update) {
       });
       if (result === 'added') await recordEvent('wallet_added', 'discovery')
         .catch(error => console.error('Telegram Discovery wallet analytics failed', error));
-      const status = result === 'added' ? 'Tracking enabled. New transactions will arrive in this chat.' :
+      const status = result === 'added' ? (verdict === 'pending' ? guardText.pending : 'Tracking enabled. New transactions will arrive in this chat.') :
         result === 'already' ? 'This wallet is already tracked.' : `${TELEGRAM_WALLET_LIMIT}-wallet limit reached.`;
       return send(chatId, `${profile.name}\n${status}`, [[{ text: '← Discovery', callback_data: 'discovery' }], ...menu()]);
     }
@@ -335,6 +340,7 @@ export async function handleTelegramUpdate(update: Update) {
     await db.telegramUpdates.updateOne({ _id: String(update.update_id) }, { $set: { walletAction: action } });
     const lines = input.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     if (lines.length > 100) return send(chatId, 'Send at most 100 wallets per message.');
+    const checks = await inspectNewWatches(action === 'add' ? lines.map(line => line.split(/\s+/)[0]) : []);
     const { results, completed, changedIndexes } = await withAccountMutation(userId, async (database, session, accountId) => {
       const options = { session };
       const results: string[] = [];
@@ -352,6 +358,11 @@ export async function handleTelegramUpdate(update: Update) {
           continue;
         }
         if (!name || name.length > 40) { results.push(`${label}: use ADDRESS Name (name: 1–40 characters).`); continue; }
+        const verdict = checks.get(address) ?? 'pending';
+        if (verdict !== 'ok' && verdict !== 'pending') {
+          results.push(`${label}: ${verdict === 'busy' ? 'Too active. Try again in an hour.' : guardText[verdict]}`);
+          continue;
+        }
         const walletId = `tg:${chatId}:${update.update_id}:${index}`;
         const existing = await database.wallets.findOne({ userId: accountId, address, deletedAt: null }, options);
         if (existing) {
@@ -362,7 +373,7 @@ export async function handleTelegramUpdate(update: Update) {
         if (await database.wallets.countDocuments({ userId: accountId, deletedAt: null }, options) >= TELEGRAM_WALLET_LIMIT) { results.push(`${label}: ${TELEGRAM_WALLET_LIMIT}-wallet limit reached.`); continue; }
         try {
           await database.wallets.updateOne({ _id: walletId }, { $setOnInsert: {
-            userId: accountId, name, address, chain: 'solana', status: 'active', createdAt: new Date(), deletedAt: null,
+            userId: accountId, name, address, chain: 'solana', ...newWatch(verdict), createdAt: new Date(), deletedAt: null,
           } }, { ...options, upsert: true });
           completed++;
           changedIndexes.push(index);
@@ -380,7 +391,7 @@ export async function handleTelegramUpdate(update: Update) {
       .catch(error => console.error('Telegram analytics wallet change failed', error));
     return send(chatId, [
       `${action === 'add' ? 'Added' : 'Removed'} ${completed} of ${lines.length} wallets.`,
-      action === 'add' ? 'Every detected transaction will be sent directly to this chat.' : 'Notifications stopped for removed wallets.',
+      action === 'add' ? ([...checks.values()].includes('pending') ? 'Tracking starts after verification. See /wallets for status.' : 'Every detected transaction will be sent directly to this chat.') : 'Notifications stopped for removed wallets.',
       ...results.slice(0, 20),
       ...(results.length > 20 ? [`…and ${results.length - 20} more errors.`] : []),
       ...(results.length ? ['Correct the listed lines and resend them, or use /cancel.'] : []),
@@ -396,7 +407,10 @@ export async function handleTelegramUpdate(update: Update) {
     if (wallets.length > TELEGRAM_WALLET_PAGE_SIZE) navigation.push({ text: 'Next →', callback_data: `wallets:${page + 1}` });
     if (navigation.length) buttons.push(navigation);
     if (rows.length) buttons.push([CLAIM_FUND_BUTTON]);
-    return send(chatId, rows.length ? rows.map(w => `${w.name}\n${w.address}`).join('\n\n') : 'No wallets yet. Use /add ADDRESS Name.', [...buttons, ...menu()]);
+    return send(chatId, rows.length ? rows.map(w => {
+      const note = w.watchGuard ? guardText[w.watchGuard] : w.status === 'syncing' ? guardText.pending : '';
+      return `${w.name}\n${w.address}${note ? '\n' + note : ''}`;
+    }).join('\n\n') : 'No wallets yet. Use /add ADDRESS Name.', [...buttons, ...menu()]);
   }
   return send(chatId, help());
 }

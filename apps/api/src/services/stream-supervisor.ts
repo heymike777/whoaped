@@ -12,6 +12,8 @@ import { drainTelegramJobs } from './telegram.js';
 import { drainTelegramGa4Events } from './telegram-ga4.js';
 import { eligibleSubscriptionPlan, resumeAccountsAtSlot } from './rate-limits.js';
 import { StreamTimingReporter } from './stream-timing.js';
+import { AddressTraffic, quarantineHotAddresses, screenWalletBatch } from './watch-guard.js';
+import { solanaAdapter } from '../chains/solana.js';
 import WebSocket from 'ws';
 
 function positiveInteger(value: string | undefined, fallback: number, maximum = Number.MAX_SAFE_INTEGER) {
@@ -141,6 +143,8 @@ export class ParsedStreamSupervisor {
   private readonly connectionHealth = new Map<number, ConnectionHealth>();
   private lastDrainStartedAt = 0;
   private refreshing?: Promise<void>;
+  private screening?: Promise<void>;
+  private readonly traffic = new AddressTraffic();
 
   constructor(private readonly createSocket: (url: string) => WebSocket =
     url => new WebSocket(url, { handshakeTimeout: SUBSCRIPTION_TIMEOUT_MS })) {}
@@ -217,8 +221,15 @@ export class ParsedStreamSupervisor {
   }
 
   private async rebuildSubscriptions() {
+    // Keep readiness, socket health and notification drains independent of RPC latency.
+    this.screening ??= screenWalletBatch()
+      .catch(() => console.warn('watch_guard_check_failed'))
+      .finally(() => { this.screening = undefined; });
     const plan = await eligibleSubscriptionPlan();
-    const { addresses, fingerprint } = plan;
+    if (this.stopped) return;
+    this.traffic.prune();
+    const addresses = plan.addresses.filter(address => !this.traffic.blocked(address));
+    const fingerprint = JSON.stringify([addresses, plan.resuming]);
     this.lastRefreshAt = Date.now();
     if (fingerprint === this.fingerprint) return;
 
@@ -254,6 +265,7 @@ export class ParsedStreamSupervisor {
     this.connectionHealth.set(connectionIndex, health);
     const pingIds = new Set<number>();
     const subscriptionIds = new Set(streamSubscriptions(addresses, true).map((request) => request.id));
+    const subscribed = new Set(addresses);
     let pingSequence = 0;
     let processing = Promise.resolve();
     let processingFailed = false;
@@ -374,13 +386,31 @@ export class ParsedStreamSupervisor {
       console.log(`Parsed Streams connection ${connectionIndex} opened; awaiting subscription acknowledgements`);
     });
 
-    socket.addEventListener('message', (event) => {
+    socket.addEventListener('message', async (event) => {
       if (!current()) return;
       received();
       const streamReceivedAt = Date.now();
+      let message: RpcResponse | StreamNotification;
+      try {
+        message = JSON.parse(await messageText(event.data));
+        if (!current()) return;
+        if ('method' in message && message.method === 'parsedTransactionNotification') {
+          // Meter the socket before the serial ingestion queue or any account filters.
+          const matches = solanaAdapter.extractAddresses(streamTransaction(message)).filter(a => subscribed.has(a));
+          const hot = matches.filter(a => this.traffic.record(a, streamReceivedAt));
+          if (hot.length) {
+            console.warn('watch_guard_live_pause', { count: hot.length });
+            void quarantineHotAddresses(hot).catch(() => console.warn('watch_guard_persist_failed'));
+            void this.refreshSubscriptions().catch(() => console.warn('watch_guard_refresh_failed'));
+          }
+          if (matches.length && matches.every(a => this.traffic.blocked(a))) return;
+        }
+      } catch {
+        if (current()) socket.terminate();
+        return;
+      }
       enqueue(async () => {
         const streamProcessingStartedAt = Date.now();
-        const message = JSON.parse(await messageText(event.data)) as RpcResponse | StreamNotification;
         if ('error' in message && message.error) {
           if (message.id != null && subscriptionIds.has(message.id)) {
             console.warn('solana_stream_subscription_rejected', { connectionIndex, code: message.error.code });

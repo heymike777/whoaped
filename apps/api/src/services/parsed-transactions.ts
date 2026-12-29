@@ -32,6 +32,7 @@ export async function ingestParsedTransaction(
     chain: 'solana',
     deletedAt: null,
     status: { $ne: 'error' },
+    ...(options.streamTiming ? { status: 'active' as const, watchCheckedAt: { $type: 'date' as const } } : {}),
     address: { $in: addresses },
   }).toArray();
   const enabledFailedAccounts = failed ? new Set((await db.users.find({

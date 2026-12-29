@@ -1,4 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../services/watch-guard.js', async (original) => ({
+  ...await original<typeof import('../services/watch-guard.js')>(),
+  screenWalletBatch: async () => {}, quarantineHotAddresses: vi.fn(async () => {}),
+}));
+import { quarantineHotAddresses } from '../services/watch-guard.js';
 const mocks = vi.hoisted(() => ({ plan: vi.fn(), resume: vi.fn(), ingest: vi.fn() }));
 vi.mock('../services/rate-limits.js', () => ({ eligibleSubscriptionPlan: mocks.plan, resumeAccountsAtSlot: mocks.resume }));
 vi.mock('../services/parsed-transactions.js', () => ({ ingestParsedTransaction: mocks.ingest }));
@@ -191,6 +196,21 @@ describe('live-only stream', () => {
   });
 });
 describe('upstream quota enforcement', () => {
+  it('cuts a failed-frame flood before slow ingestion and keeps unrelated wallets subscribed', async () => {
+    await supervisor.start();
+    const socket = Socket.instances[0];
+    mocks.ingest.mockImplementation(() => new Promise(() => {}));
+    for (let n = 0; n < 20; n++) {
+      socket.emit('message', { data: JSON.stringify({ method: 'parsedTransactionNotification', params: {
+        result: { context: { slot: n }, value: { transaction: { signature: String(n), status: 'error', accountKeys: ['A', 'A'] } } },
+      } }) });
+    }
+    await flush();
+    expect(quarantineHotAddresses).toHaveBeenCalledExactlyOnceWith(['A']);
+    expect(socket.closed).toBe(true);
+    Socket.instances[1].emit('open');
+    expect(Socket.instances[1].sent[0].params[0].accounts.include).toEqual(['B']);
+  });
   it('keeps draining mobile pushes while a portfolio Telegram command is slow', async () => {
     vi.mocked(drainTelegramJobs).mockReturnValue(new Promise(() => {}));
     await supervisor.start();
